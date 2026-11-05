@@ -624,6 +624,9 @@ func (h *windowHost) idle() {
 	if r, ok := h.gpu.(interface{ TrimIdleImages() }); ok {
 		r.TrimIdleImages()
 	}
+	if g, ok := h.gpu.(interface{ Idle() }); ok {
+		g.Idle()
+	}
 	if s, ok := h.conn.Surface.(platform.IdleSurface); ok {
 		s.Idle()
 	}
