@@ -92,6 +92,9 @@ type window struct {
 	// taskbarButton is whether Explorer has sent TaskbarButtonCreated for
 	// the window's current taskbar button.
 	taskbarButton bool
+	// thumbnail is the image shown as the taskbar thumbnail in place of
+	// the window (iconicthumb.go), nil for the window.
+	thumbnail iconicImage
 	// placing is the rectangle, in pixels, that place is moving the window
 	// to, already in the DPI of its display: WM_DPICHANGED keeps it.
 	placing *rect
@@ -556,6 +559,10 @@ func (w *window) syncWebViewEnabled() {
 
 // message handles a window message; ok false lets DefWindowProc run.
 func (w *window) message(m uint32, wp, lp uintptr) (uintptr, bool) {
+	if m == wmDwmSendIconicThumbnail {
+		w.sendIconicThumbnail(lp)
+		return 0, true
+	}
 	if m == w.b.taskbarButtonCreated && m != 0 {
 		w.taskbarButton = true
 		w.applyTaskbar()

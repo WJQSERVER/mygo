@@ -347,6 +347,9 @@ func (b *Backend) ClickMenuItem(id int) { b.h.MenuItemClicked(id) }
 // ClickMenuItem simulates choosing an item of this window's menu.
 func (w *Window) ClickMenuItem(id int) { w.H.MenuItemClicked(id) }
 
+// SetThumbnail keeps the image in Thumbnail.
+func (w *Window) SetThumbnail(png []byte) { w.mu.Lock(); w.Thumbnail = png; w.mu.Unlock() }
+
 func (b *Backend) SetApplicationMenu(m *platform.Menu) {
 	b.mu.Lock()
 	b.appMenu = m
@@ -615,6 +618,8 @@ type Window struct {
 	OnAllWorkspaces bool
 	AutoHidesMenu   bool
 	Icon            []byte
+	// Thumbnail is the image SetThumbnail set last.
+	Thumbnail []byte
 	// RepresentedFile and DocumentEdited are what SetRepresentedFile and
 	// SetDocumentEdited set.
 	RepresentedFile string

@@ -699,6 +699,9 @@ type Window interface {
 	// launcher entry: state is "" (none), "normal", "indeterminate",
 	// "paused" or "error", value between 0 and 1.
 	SetProgressBar(state string, value float64)
+	// SetThumbnail shows a PNG or JPEG image as the window's taskbar thumbnail in
+	// place of the window (Windows); nil shows the window again.
+	SetThumbnail(png []byte)
 	FlashFrame(flash bool)
 	SetSkipTaskbar(v bool)
 	SetVisibleOnAllWorkspaces(v bool)
