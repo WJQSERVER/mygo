@@ -51,6 +51,12 @@ type Glass struct {
 	Clarity float32
 	// hover follows the pointer over an interactive glass, from 0 to 1.
 	hover float32
+	// Basis, for a pane on its way to its size, as one growing out of the
+	// button that opened it, is the shorter side it has there, in DIPs:
+	// its material is the one of that size all the way, rather than going
+	// from a control's to a pane's as it grows, its blur and its bezel
+	// changing with every frame of the way.
+	Basis float32
 }
 
 // pressKey is the key of an interactive glass's animation.
@@ -188,7 +194,15 @@ func paint(p *ui.Painter, box ui.Rect, radii [4]float32, g Glass) {
 		paintOpaque(p, box, radii, g)
 		return
 	}
-	mat := paneMaterial(min(box.W, box.H), p.Scale(), g.Clarity, g.Style == Clear, p.Theme().Dark)
+	m := min(box.W, box.H)
+	if g.Basis > 0 {
+		m = g.Basis
+	}
+	mat := paneMaterial(m, p.Scale(), g.Clarity, g.Style == Clear, p.Theme().Dark)
+	if half := min(box.W, box.H) / 2 * p.Scale(); mat.bezel > half {
+		// Smaller than its basis yet, its bezel is at most half of it.
+		mat.bezel, mat.refraction = half, 1.6*half
+	}
 	if p.Preferences().HighContrast {
 		mat.rim = min(mat.rim+0.15, 1)
 		mat.rimWidth = max(mat.rimWidth, 1.5)
