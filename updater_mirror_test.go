@@ -58,9 +58,9 @@ func TestUpdateMirrorsOnly(t *testing.T) {
 	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
 	}
-	old := updateClient
-	defer func() { updateClient = old; Updater.SetMirrors(); Updater.SetMirrorsOnly(false) }()
-	updateClient = &http.Client{Transport: tr}
+	old := httpClient().Transport
+	defer func() { httpClient().Transport = old; Updater.SetMirrors(); Updater.SetMirrorsOnly(false) }()
+	httpClient().Transport = tr
 
 	const feed = "https://github.com/me/app/releases/latest/download/update.json"
 	Updater.SetMirrors("https://mirror.example.com/")
