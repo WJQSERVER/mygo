@@ -565,14 +565,16 @@ const (
 	// and other long audio: it plays on through the moments the system
 	// keeps an app waiting, as macOS does while its appearance changes,
 	// where the interactive latency runs dry and is heard to stop. Plays,
-	// pauses, seeks and volume changes are heard that much later.
+	// pauses, seeks and volume changes are heard that much later. On
+	// Windows, whose audio engine runs the mixing thread as one of its own
+	// (MMCSS), it is 100 ms, so that they are heard sooner.
 	LatencyPlayback
 )
 
 // ahead returns how much the output holds before it is heard.
 func (l Latency) ahead() time.Duration {
 	if l == LatencyPlayback {
-		return 250 * time.Millisecond
+		return playbackAhead
 	}
 	return 40 * time.Millisecond
 }

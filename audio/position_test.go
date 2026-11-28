@@ -136,3 +136,52 @@ func (s *lateSource) read(dst []float32) (int, bool) {
 func (*lateSource) seek(int64)                 {}
 func (*lateSource) setLoop(bool, int64, int64) {}
 func (*lateSource) close()                     {}
+
+// A stream running late stops in a short tail, not a step to silence that
+// clicks, and comes back in as short a fade (#38).
+func TestLateStreamDoesNotClick(t *testing.T) {
+	setup(t)
+	src := &dcSource{ready: 4000}
+	p := newPlayer(src, sampleRate, 1, -1)
+	p.Play()
+	out := render(8000)
+	src.ready = 1 << 30
+	out = append(out, render(4000)...)
+	// The largest step between two frames, the left channel's.
+	var worst float32
+	for i := 2; i < len(out); i += 2 {
+		worst = max(worst, abs32(out[i]-out[i-2]))
+	}
+	// A step from full to silence would be about 1; the tail and the fade
+	// back go in steps of about 1/144.
+	if worst > 0.05 {
+		t.Errorf("a step of %v where the stream ran late or came back", worst)
+	}
+	// It did go silent while late, and came back.
+	if !near(out[2*7000], 0) || near(out[len(out)-2], 0) {
+		t.Errorf("late %v, back %v", out[2*7000], out[len(out)-2])
+	}
+}
+
+// A dcSource has ready frames of a steady level decoded, then waits.
+type dcSource struct{ ready int }
+
+func (s *dcSource) read(dst []float32) (int, bool) {
+	n := min(len(dst), s.ready)
+	for i := range dst[:n] {
+		dst[i] = 0.7
+	}
+	s.ready -= n
+	return n, false
+}
+
+func (*dcSource) seek(int64)                 {}
+func (*dcSource) setLoop(bool, int64, int64) {}
+func (*dcSource) close()                     {}
+
+func abs32(x float32) float32 {
+	if x < 0 {
+		return -x
+	}
+	return x
+}

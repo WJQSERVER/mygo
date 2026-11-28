@@ -99,6 +99,17 @@ type voice struct {
 	gain, target, step [4]float32
 	rampLeft           int
 
+	// A stream that runs late stops in a tail of declickFrames from the
+	// last frame it gave, not in a step to silence that clicks, and comes
+	// back in as long a fade (#38): last is what it gave last, tailLeft
+	// how much of its tail is to go, late whether it waits, and backLeft
+	// how much of its fade back in is to go.
+	last     [2]float32
+	tailLeft int
+	late     bool
+	lateLoud bool // it ran late while it sounded: it fades back in
+	backLeft int
+
 	// Where the voice was in its source as the output mixed its frames,
 	// oldest first, for Position to say where it is heard.
 	marks []mark
@@ -355,12 +366,21 @@ func (v *voice) play(out []float32, master float64) (int, bool) {
 		n := int64(v.phase)
 		for v.head <= v.idx+n+int64(reach) {
 			if !v.next() {
-				// The stream is late: silence until it catches up.
+				// The stream is late: silence until it catches up, after
+				// a tail that does not click.
+				v.lateTail(out[i:])
 				return i / 2, true
 			}
 		}
 		v.idx += n
 		v.phase -= float64(n)
+		if v.late {
+			// A stream late before it gave a sound starts as it would have.
+			v.late, v.tailLeft = false, 0
+			if v.lateLoud {
+				v.backLeft = declickFrames
+			}
+		}
 		if v.ended() {
 			v.atEnd = v.atEnd || v.playing
 			v.playing = false
@@ -384,11 +404,41 @@ func (v *voice) play(out []float32, master float64) (int, bool) {
 		} else {
 			l, r = v.sample()
 		}
-		out[i] += l*v.gain[0] + r*v.gain[2]
-		out[i+1] += l*v.gain[1] + r*v.gain[3]
+		ol, or := l*v.gain[0]+r*v.gain[2], l*v.gain[1]+r*v.gain[3]
+		if v.backLeft > 0 {
+			// Back from being late: in from silence.
+			f := float32(declickFrames-v.backLeft+1) / float32(declickFrames)
+			ol, or = ol*f, or*f
+			v.backLeft--
+		}
+		out[i] += ol
+		out[i+1] += or
+		v.last = [2]float32{ol, or}
 		v.phase += step
 	}
 	return len(out) / 2, true
+}
+
+// declickFrames is how long the tail of a stream running late lasts, and
+// its fade back in: 3 ms, too short to hear as anything but softness.
+const declickFrames = sampleRate * 3 / 1000
+
+// lateTail adds to out, from where the voice ran late, what is left of
+// its tail: from the last frame it gave down to silence.
+func (v *voice) lateTail(out []float32) {
+	if !v.late {
+		v.late, v.tailLeft, v.backLeft = true, declickFrames, 0
+		v.lateLoud = v.last != [2]float32{}
+	}
+	for i := 0; i+1 < len(out) && v.tailLeft > 0; i += 2 {
+		v.tailLeft--
+		f := float32(v.tailLeft) / declickFrames
+		out[i] += v.last[0] * f
+		out[i+1] += v.last[1] * f
+	}
+	if v.tailLeft == 0 {
+		v.last = [2]float32{}
+	}
 }
 
 // sample interpolates between frames idx and idx+1 with a Catmull-Rom

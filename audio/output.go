@@ -61,6 +61,10 @@ func mixFor(buf []float32, lat Latency) (busy, ok bool) {
 
 // run opens the device while anything plays, and mixes into it.
 func run() {
+	// Devices that need it, as COM's, stay on one thread: one the system
+	// schedules as audio, where it can.
+	runtime.LockOSThread()
+	audioThread()
 	for {
 		for !active() {
 			<-wake
