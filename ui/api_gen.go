@@ -8833,6 +8833,23 @@ func (_handle Element) Tooltip(s string) Element {
 	return wrapElement(_node.Tooltip(s))
 }
 
+// TooltipAt is Tooltip, whose tip goes elsewhere: its point self on the
+// element at, at the anchors given — after at, aligning self with it, as a
+// button's tip beside the field it acts on, whose own popup opens below it.
+//
+//	field := ui.TextInputBase(c, &s.name).Label("name")
+//	ui.Button(c.Key("scan")).TooltipAt("Scan", field, ui.AnchorEnd, ui.AnchorStart)
+func (_handle Element) TooltipAt(s string, at Element, atAnchor Anchor, selfAnchor Anchor) Element {
+	_node := _handle.node()
+	if _node == nil {
+		return Element{}
+	}
+	_ctx := _node.c
+	_ = _ctx
+	_at := at.node()
+	return wrapElement(_node.TooltipAt(s, _at, atAnchor, selfAnchor))
+}
+
 // Top, Right, Bottom and Left place an Absolute element. On an element in
 // its parent's layout, they move it from where the layout put it, as CSS's
 // relative positioning does, without moving its siblings.

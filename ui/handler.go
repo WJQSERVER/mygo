@@ -83,7 +83,11 @@ type InputEvent struct {
 	// platform does not report it, as for a mouse's side buttons, whose
 	// keys are KeyBack and KeyForward. It alone names a key whose Key is
 	// KeyUnknown, as a modifier on its own or Caps Lock.
-	Code   KeyCode
+	Code KeyCode
+	// Keypad marks a key of the numeric keypad, which Key names as the
+	// key it types elsewhere: Key1 for the keypad's 1 (InputKeyDown,
+	// InputKeyUp).
+	Keypad bool
 	Mods   Modifiers
 	Repeat bool
 	// Text of InputText, InputCompose and InputCommand, and Caret the

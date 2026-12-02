@@ -643,7 +643,7 @@ type SurfaceEvent struct {
 	// Code is the key by its position, on any keyboard and with the sides
 	// of the modifiers told apart; CodeUnknown where the backend does not
 	// report it. KeyPressed, KeyReleased and the raw keys have it.
-	Code   KeyCode
+	Code KeyCode
 	// Keypad marks a key of the numeric keypad: its digits come as Key0
 	// to Key9, as the row over the letters types them, its minus, point
 	// and slash as KeyMinus, KeyPeriod and KeySlash, its plus as KeyEqual.

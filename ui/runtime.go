@@ -118,6 +118,7 @@ type engine struct {
 	// byPosition holds the keys whose press stood for its physical key
 	// (keyDownPhysical), until their release does the same.
 	byPosition      map[Key]bool
+	keypad          bool // the key pressed now is of the numeric keypad (InputEvent.Keypad)
 	owner           weak.Pointer[engine]
 	epoch           uint64
 	parts           []any

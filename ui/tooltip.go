@@ -39,10 +39,14 @@ type tooltips struct {
 
 type pendingTip struct {
 	anchor *node
-	text   string
-	theme  *Theme
-	dir    uint8
-	inert  bool
+	// at, when set, is the element the tip shows beside, rather than the
+	// anchor itself, and at, self the anchors of that placement: the tip
+	// goes after at, aligning self with it (TooltipAt).
+	at, self *node
+	text     string
+	theme    *Theme
+	dir      uint8
+	inert    bool
 }
 
 // TooltipBase shows a tip without a look by anchor: fn styles the tip and
@@ -161,6 +165,39 @@ func (e *node) Tooltip(s string) *node {
 	return e
 }
 
+// TooltipAt is Tooltip, whose tip goes elsewhere: its point self on the
+// element at, at the anchors given — after at, aligning self with it, as a
+// button's tip beside the field it acts on, whose own popup opens below it.
+func (e *node) TooltipAt(s string, at *node, atAnchor, selfAnchor Anchor) *node {
+	if e.description == "" {
+		e.description = s
+	}
+	if s == "" || at == nil {
+		return e.Tooltip(s)
+	}
+	e.flags |= flagHover
+	e.tip = true
+	c := e.c
+	dir := e.dir
+	if c.parent != nil {
+		dir = c.parent.dir
+	}
+	if n := len(c.rt.tips.pending); n > 0 && c.rt.tips.pending[n-1].anchor == e {
+		c.rt.tips.pending[n-1] = pendingTip{anchor: e, at: at, self: e, text: s, theme: c.theme, dir: dir, inert: c.inert}
+		return e
+	}
+	c.rt.tips.pending = append(c.rt.tips.pending, pendingTip{
+		anchor: e,
+		at:     at,
+		self:   e,
+		text:   s,
+		theme:  c.theme,
+		dir:    dir,
+		inert:  c.inert,
+	})
+	return e
+}
+
 // buildTooltips builds the Tooltip overlays queued during the view pass,
 // after any chained Key has given each anchor its final ID and state.
 func (rt *engine) buildTooltips(c *context) {
@@ -175,12 +212,18 @@ func (rt *engine) buildTooltips(c *context) {
 		c.theme, c.inert = t, p.inert
 		c.parent = c.root
 		c.root.dir = p.dir
+		// The tip goes beside the element it names (TooltipAt), where the
+		// anchor itself is already something whose popup opens below it.
+		from, top, bottom := p.anchor, AnchorTop, AnchorBottom
+		if p.at != nil {
+			from, top, bottom = p.at, AnchorEnd, AnchorStart
+		}
 		tooltipBase(c, p.anchor, func(tip *node) {
 			tip.MaxWidth(t.Space(80)).Padding(t.Space(1.25), t.Space(2)).Radius(t.Space(1.25)).
 				Background(fill).TextColor(text).FontSize(t.FontSize - 1)
 			tip.Shadow(0, 2, 8, 0, RGBA(0, 0, 0, 0.2))
 			tip.Children(func() { coreText(c, p.text) })
-			tip.AttachTo(p.anchor, AnchorTop, AnchorBottom).Margin(0, 0, t.Space(1.5), 0)
+			tip.AttachTo(from, top, bottom).Margin(0, 0, t.Space(1.5), 0)
 		})
 	}
 	c.root.dir = savedDir
