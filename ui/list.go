@@ -1148,6 +1148,7 @@ func (f *listFrame) dragged(i int) []int {
 // they would go, and moves them there as they drop (ListState.Reorder).
 func (f *listFrame) reorder() {
 	s, e := f.s, f.e
+	s.lifting = false
 	if s.Reorder == nil {
 		return
 	}
