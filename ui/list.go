@@ -127,6 +127,11 @@ type ListState struct {
 	// its section scroll under it, until the next header pushes it away.
 	// Give headers a background. Headers are not chosen.
 	Header func(row int) bool
+	// Fixed, when set, reports whether row i stays where it is in a list
+	// with Reorder, as a title over the rows or a note under them: it is
+	// not dragged, and rows go before the rows over it and after those
+	// under it.
+	Fixed func(row int) bool
 	// Reorder, when set, lets the user drag rows to another place in the
 	// list: the rows chosen, when the row dragged is one, else that row,
 	// which the list passes in order, and the row they go before, the
@@ -1000,7 +1005,7 @@ func (f *listFrame) build(i int) *node {
 			})
 		}
 	}
-	if (s.Reorder != nil || s.DragRows != nil) && !f.isHeader(i) {
+	if (s.Reorder != nil || s.DragRows != nil) && !f.isFixed(i) {
 		w.dragFrom(func() any { return f.dragValue(i) })
 		if w.Dragging() {
 			// Where the row was, as it moves with the pointer.
@@ -1043,6 +1048,12 @@ func (s *ListState) selectionColors(w *node, t *Theme) {
 }
 
 func (f *listFrame) isHeader(i int) bool { return f.s.Header != nil && f.s.Header(i) }
+
+// isFixed reports whether row i is not dragged, nor rows before it
+// (Fixed): a header's, or one a Fixed names.
+func (f *listFrame) isFixed(i int) bool {
+	return f.isHeader(i) || f.s.Fixed != nil && f.s.Fixed(i)
+}
 
 // cursor returns where the keys move the choice from, or nil when the list
 // does not choose rows: *Selected, or the row last chosen in a list
@@ -1093,7 +1104,7 @@ func (f *listFrame) dragged(i int) []int {
 	}
 	var rows []int
 	for j := range f.n {
-		if !f.isHeader(j) && f.chosen(j, f.key(j)) {
+		if !f.isFixed(j) && f.chosen(j, f.key(j)) {
 			rows = append(rows, j)
 		}
 	}
@@ -1158,7 +1169,7 @@ func (f *listFrame) dropAt(y float32) int {
 	to, below := -1, -1
 	for id, r := range f.s.rows {
 		st := f.c.rt.states[id]
-		if st == nil || f.isHeader(r.row) {
+		if st == nil || f.isFixed(r.row) {
 			continue
 		}
 		if y < st.y+st.h/2 {

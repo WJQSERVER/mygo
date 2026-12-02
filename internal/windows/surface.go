@@ -121,6 +121,11 @@ type surface struct {
 	clientComposition platform.InputComposition
 	w                 *window
 	hwnd              uintptr
+	// keepSize keeps the surface its size while the window is minimized,
+	// for automation to lay out and draw it out of sight
+	// (KeepSizeWhenMinimized); width and height are its size when fit last.
+	keepSize      bool
+	width, height int32
 
 	paintDC uintptr
 	// now tells that a frame draws at once: one a resize draws, or one
@@ -140,8 +145,10 @@ type surface struct {
 	// pointerAt is where on the screen the last WM_POINTER message's
 	// pointer was, in pixels (pointerMessage).
 	pointerAt point
-	// touch follows the fingers on the surface (fingerMessage).
-	touch platform.TouchGesture
+	// touch follows the fingers on the surface (fingerMessage);
+	// fingerAutomated tells that the finger is a tool's (AutomationFinger).
+	touch           platform.TouchGesture
+	fingerAutomated bool
 	// canceledUp tells that the system took the press of the pen or the
 	// finger (cancelPress): the mouse button's release that follows is
 	// its, and goes nowhere.
@@ -234,8 +241,12 @@ func newSurface(w *window) *surface {
 
 // fit makes the surface fill the client area of its window.
 func (s *surface) fit() {
+	if s.keepSize && s.w.IsMinimized() {
+		return
+	}
 	var r rect
 	procGetClientRect.Call(s.w.hwnd, uintptr(unsafe.Pointer(&r)))
+	s.width, s.height = r.Right-r.Left, r.Bottom-r.Top
 	procSetWindowPos.Call(s.hwnd, 0, 0, 0, uintptr(r.Right-r.Left), uintptr(r.Bottom-r.Top), swpNoZOrder|swpNoActivate)
 }
 

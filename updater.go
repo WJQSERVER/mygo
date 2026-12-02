@@ -57,8 +57,12 @@ type UpdaterModule struct{}
 // Updater installs new versions of the app.
 var Updater = &UpdaterModule{}
 
-// prereleases is set while Check offers prereleases (SetPrereleases).
-var prereleases atomic.Bool
+// prereleases is set while Check offers prereleases (SetPrereleases), from
+// the release prereleaseTag names (SetPrereleaseTag).
+var (
+	prereleases   atomic.Bool
+	prereleaseTag atomic.Pointer[string]
+)
 
 // updateSource is the source of SetSource, nil for the feed of
 // mygo.config.ts.
@@ -159,6 +163,9 @@ type Update struct {
 	Notes   string
 	// Date is when the update was built.
 	Date time.Time
+	// Older reports that Version comes before the running one: only
+	// CheckAny finds such an update.
+	Older bool
 
 	manifest update.Manifest
 	key      string
@@ -195,11 +202,30 @@ func (u *UpdaterModule) Check(ctx context.Context) (*Update, error) {
 	if !u.Enabled() {
 		return nil, ErrUpdatesDisabled
 	}
-	var src UpdateSource = feedSource(packageUpdateFeed)
+	return checkUpdate(ctx, feedSource(packageUpdateFeed), packageUpdateKey, App.Version(), checkOptions{pre: prereleases.Load(), tag: prereleaseFrom()})
+}
+
+// CheckAny is Check that also returns a version older than the running
+// one, its Older set, and nil only when it is the one running: for the
+// users who leave the prereleases and go back to the release. The app
+// asks them first.
+func (u *UpdaterModule) CheckAny(ctx context.Context) (*Update, error) {
+	if !u.Enabled() {
+		return nil, ErrUpdatesDisabled
+	}
+	src := UpdateSource(feedSource(packageUpdateFeed))
 	if s := updateSource.Load(); s != nil {
 		src = *s
 	}
-	return checkUpdate(ctx, src, packageUpdateKey, App.Version(), prereleases.Load())
+	return checkUpdate(ctx, src, packageUpdateKey, App.Version(), checkOptions{pre: prereleases.Load(), tag: prereleaseFrom(), older: true})
+}
+
+// checkOptions are what a check offers: prereleases, from the release
+// tagged tag when it is not empty, and versions older than the running one.
+type checkOptions struct {
+	pre   bool
+	tag   string
+	older bool
 }
 
 // SetPrereleases makes Check offer prereleases too, such as 1.3.0-beta.1,
@@ -216,6 +242,23 @@ func (u *UpdaterModule) SetPrereleases(on bool) { prereleases.Store(on) }
 
 // Prereleases reports whether Check offers prereleases (SetPrereleases).
 func (u *UpdaterModule) Prereleases() bool { return prereleases.Load() }
+
+// SetPrereleaseTag has Check, with prereleases on and updates on GitHub,
+// take the newest prerelease from the manifests that the release tagged
+// tag holds, each prerelease's put over those before, rather than from a
+// list of the releases: the manifest is a small file that mirrors
+// (SetMirrors) carry, where many refuse the GitHub API, and GitHub limits
+// how often a network may ask it. Check takes the latest release instead
+// when that is newer, or when tag holds no manifest. The empty tag, the
+// default, lists the releases.
+func (u *UpdaterModule) SetPrereleaseTag(tag string) { prereleaseTag.Store(&tag) }
+
+func prereleaseFrom() string {
+	if p := prereleaseTag.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
 
 // feedSource is the update feed that mygo.config.ts configures, the URL of
 // a manifest or a feed that update.ResolveFeed resolves.
@@ -237,25 +280,90 @@ func (f feedSource) Open(ctx context.Context, url string) (io.ReadCloser, error)
 	return httpGet(ctx, url)
 }
 
-func checkUpdate(ctx context.Context, src UpdateSource, key, current string, pre bool) (*Update, error) {
-	body, err := src.Manifest(ctx, pre)
+// checkUpdate asks src for the manifest of the version to offer, and tells
+// by opts whether prereleases come from a release tagged tag and whether a
+// version older than the running one is wanted (CheckAny).
+func checkUpdate(ctx context.Context, src UpdateSource, key, current string, opts checkOptions) (*Update, error) {
+	m, err := findManifest(ctx, src, opts)
 	if err != nil {
 		return nil, fmt.Errorf("mygo: checking for updates: %w", err)
 	}
-	defer body.Close()
-	var m update.Manifest
-	if err := json.UnmarshalRead(io.LimitReader(body, update.MaxManifestSize), &m); err != nil {
-		return nil, fmt.Errorf("mygo: checking for updates: %w", err)
-	}
-	if m.Version == "" || m.URL == "" || m.Signature == "" {
-		return nil, errors.New("mygo: checking for updates: incomplete manifest")
-	}
-	if update.Compare(m.Version, current) <= 0 {
+	newer := update.Compare(m.Version, current)
+	if newer == 0 || newer < 0 && !opts.older {
 		return nil, nil
 	}
-	up := &Update{Version: m.Version, Notes: m.Notes, manifest: m, key: key, current: current, source: src}
+	up := &Update{Version: m.Version, Notes: m.Notes, Older: newer < 0, manifest: m, key: key, current: current, source: src}
 	up.Date, _ = time.Parse(time.RFC3339, m.Date)
 	return up, nil
+}
+
+// findManifest returns the manifest of the version that src offers, from
+// the release tagged tag when prereleases come from one (SetPrereleaseTag).
+func findManifest(ctx context.Context, src UpdateSource, opts checkOptions) (update.Manifest, error) {
+	if opts.pre && opts.tag != "" {
+		if f, isFeed := src.(feedSource); isFeed {
+			if tagged, ok := update.FeedOfTag(string(f), opts.tag); ok {
+				return newestManifest(ctx, string(f), tagged)
+			}
+		}
+	}
+	body, err := src.Manifest(ctx, opts.pre)
+	if err != nil {
+		return update.Manifest{}, err
+	}
+	return getManifest(ctx, body)
+}
+
+// newestManifest returns the newer of the manifests of feed, the releases',
+// and pre, the prereleases', which may not be there. Both are asked at
+// once, as a check waits on slow networks.
+func newestManifest(ctx context.Context, feed, pre string) (update.Manifest, error) {
+	type answer struct {
+		m   update.Manifest
+		err error
+	}
+	prerelease := make(chan answer, 1)
+	go func() {
+		body, err := httpGet(ctx, pre)
+		var m update.Manifest
+		if err == nil {
+			m, err = getManifest(ctx, body)
+		}
+		prerelease <- answer{m, err}
+	}()
+	var release answer
+	if feed, err := update.ResolveFeed(ctx, feed, httpGet); err != nil {
+		release.err = err
+	} else if body, err := httpGet(ctx, feed); err != nil {
+		release.err = err
+	} else {
+		release.m, release.err = getManifest(ctx, body)
+	}
+	p := <-prerelease
+	var status *statusError
+	none := errors.As(p.err, &status) && status.code == http.StatusNotFound
+	switch {
+	case p.err != nil && !none:
+		return update.Manifest{}, p.err
+	case release.err != nil:
+		return update.Manifest{}, release.err
+	case none || update.Compare(release.m.Version, p.m.Version) >= 0:
+		return release.m, nil
+	}
+	return p.m, nil
+}
+
+// getManifest reads the manifest that body holds.
+func getManifest(ctx context.Context, body io.ReadCloser) (update.Manifest, error) {
+	var m update.Manifest
+	defer body.Close()
+	if err := json.UnmarshalRead(io.LimitReader(body, update.MaxManifestSize), &m); err != nil {
+		return m, err
+	}
+	if m.Version == "" || m.URL == "" || m.Signature == "" {
+		return m, errors.New("incomplete manifest")
+	}
+	return m, nil
 }
 
 // Install downloads the update, checks that it is signed with the app's
@@ -906,7 +1014,7 @@ func httpGetOnce(ctx context.Context, rawURL string) (io.ReadCloser, error) {
 			resp.Body.Close()
 			cancel()
 			if !transientStatus(resp.StatusCode) || try >= len(httpRetries) {
-				return nil, fmt.Errorf("GET %s: %s", rawURL, resp.Status)
+				return nil, &statusError{url: rawURL, status: resp.Status, code: resp.StatusCode}
 			}
 			wait = retryAfter(resp.Header.Get("Retry-After"))
 		}
@@ -1054,6 +1162,14 @@ func retryAfter(h string) time.Duration {
 	}
 	return min(time.Duration(n)*time.Second, 30*time.Second)
 }
+
+// statusError is an answer other than 200 OK.
+type statusError struct {
+	url, status string
+	code        int
+}
+
+func (e *statusError) Error() string { return "GET " + e.url + ": " + e.status }
 
 func isLoopback(host string) bool {
 	if host == "localhost" {

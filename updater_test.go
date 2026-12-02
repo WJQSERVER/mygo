@@ -145,25 +145,25 @@ func TestUpdater(t *testing.T) {
 	if _, err := Updater.Check(ctx); err != ErrUpdatesDisabled {
 		t.Errorf("Check without updates: %v", err)
 	}
-	up, err := checkUpdate(ctx, feedSource(srv.URL+"/update.json"), key, "1.1.9", false)
+	up, err := checkUpdate(ctx, feedSource(srv.URL+"/update.json"), key, "1.1.9", checkOptions{pre: false})
 	if err != nil || up == nil || up.Version != "1.2.0" || up.Notes != "- Faster" || up.Date.Year() != 2026 {
 		t.Fatalf("checkUpdate = %+v, %v", up, err)
 	}
 	// An app on a prerelease, whose user turned prereleases off, takes no
 	// older version, and the release of its version once there is one.
 	for _, current := range []string{"1.2.0", "1.10.0", "1.3.0-beta.1"} {
-		if up, err := checkUpdate(ctx, feedSource(srv.URL+"/update.json"), key, current, false); up != nil || err != nil {
+		if up, err := checkUpdate(ctx, feedSource(srv.URL+"/update.json"), key, current, checkOptions{pre: false}); up != nil || err != nil {
 			t.Errorf("checkUpdate from %s = %+v, %v", current, up, err)
 		}
 	}
-	if up, err := checkUpdate(ctx, feedSource(srv.URL+"/update.json"), key, "1.2.0-rc.1", false); err != nil || up == nil || up.Version != "1.2.0" {
+	if up, err := checkUpdate(ctx, feedSource(srv.URL+"/update.json"), key, "1.2.0-rc.1", checkOptions{pre: false}); err != nil || up == nil || up.Version != "1.2.0" {
 		t.Errorf("checkUpdate from 1.2.0-rc.1 = %+v, %v", up, err)
 	}
 	// Feeds of updates.url are the same with prereleases on.
-	if up, err := checkUpdate(ctx, feedSource(srv.URL+"/update.json"), key, "1.1.9", true); err != nil || up == nil || up.Version != "1.2.0" {
+	if up, err := checkUpdate(ctx, feedSource(srv.URL+"/update.json"), key, "1.1.9", checkOptions{pre: true}); err != nil || up == nil || up.Version != "1.2.0" {
 		t.Errorf("checkUpdate with prereleases = %+v, %v", up, err)
 	}
-	if _, err := checkUpdate(ctx, feedSource("http://example.com/update.json"), key, "1.0.0", false); err == nil || !strings.Contains(err.Error(), "HTTPS") {
+	if _, err := checkUpdate(ctx, feedSource("http://example.com/update.json"), key, "1.0.0", checkOptions{pre: false}); err == nil || !strings.Contains(err.Error(), "HTTPS") {
 		t.Errorf("plain HTTP: %v", err)
 	}
 
@@ -210,7 +210,7 @@ func TestUpdater(t *testing.T) {
 func TestUpdaterDelta(t *testing.T) {
 	ctx := context.Background()
 	srv, key, m, requests := updateServer(t, "1.2.0", "v2, a bigger version", "1.1.9")
-	up, err := checkUpdate(ctx, feedSource(srv.URL+"/update.json"), key, "1.1.9", false)
+	up, err := checkUpdate(ctx, feedSource(srv.URL+"/update.json"), key, "1.1.9", checkOptions{pre: false})
 	if err != nil || len(up.manifest.Deltas) != 1 {
 		t.Fatalf("checkUpdate = %+v, %v", up, err)
 	}
@@ -312,7 +312,7 @@ func TestUpdaterWaitsForTheAppToExit(t *testing.T) {
 	}
 	ctx := context.Background()
 	srv, key, _, _ := updateServer(t, "1.2.0", "v2", "")
-	up, err := checkUpdate(ctx, feedSource(srv.URL+"/update.json"), key, "1.1.9", false)
+	up, err := checkUpdate(ctx, feedSource(srv.URL+"/update.json"), key, "1.1.9", checkOptions{pre: false})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -340,7 +340,7 @@ func TestUpdaterWaitsForOpenFiles(t *testing.T) {
 	}
 	ctx := context.Background()
 	srv, key, _, _ := updateServer(t, "1.2.0", "v2", "")
-	up, err := checkUpdate(ctx, feedSource(srv.URL+"/update.json"), key, "1.1.9", false)
+	up, err := checkUpdate(ctx, feedSource(srv.URL+"/update.json"), key, "1.1.9", checkOptions{pre: false})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -422,7 +422,7 @@ func TestUpdaterSource(t *testing.T) {
 	// httpGet refuses this URL: only the source can download it.
 	m.URL = "service:app.tar.gz"
 	src := &testSource{srv: srv, m: m}
-	up, err := checkUpdate(ctx, src, key, "1.1.9", true)
+	up, err := checkUpdate(ctx, src, key, "1.1.9", checkOptions{pre: true})
 	if err != nil || up == nil || up.Version != "1.2.0" || up.Notes != "- Faster" {
 		t.Fatalf("checkUpdate = %+v, %v", up, err)
 	}
@@ -447,11 +447,11 @@ func TestUpdaterSource(t *testing.T) {
 	// is not signed, and Install one that is signed badly, which changes
 	// nothing.
 	src.m.Signature = ""
-	if up, err := checkUpdate(ctx, src, key, "1.1.9", false); err == nil {
+	if up, err := checkUpdate(ctx, src, key, "1.1.9", checkOptions{pre: false}); err == nil {
 		t.Errorf("an unsigned update was offered: %+v", up)
 	}
 	src.m.Signature = base64.StdEncoding.EncodeToString(make([]byte, 64))
-	up, err = checkUpdate(ctx, src, key, "1.1.9", false)
+	up, err = checkUpdate(ctx, src, key, "1.1.9", checkOptions{pre: false})
 	if err != nil || up == nil {
 		t.Fatalf("checkUpdate = %+v, %v", up, err)
 	}
