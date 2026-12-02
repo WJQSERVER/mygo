@@ -1039,7 +1039,7 @@ func (s *surface) message(hwnd uintptr, m uint32, wp, lp uintptr) (uintptr, bool
 		rawTaken := false
 		k, physical, ok := keyAndPosition(wp, lp, false, modifiers)
 		if ok {
-			s.keyTaken = s.send(platform.SurfaceEvent{Kind: platform.KeyPressed, Key: k, PhysicalKey: physical, Code: keyCode(wp, lp), Mods: modifiers, Repeat: lp&(1<<30) != 0})
+			s.keyTaken = s.send(platform.SurfaceEvent{Kind: platform.KeyPressed, Key: k, PhysicalKey: physical, Code: keyCode(wp, lp), Keypad: keypadVK(wp), Mods: modifiers, Repeat: lp&(1<<30) != 0})
 		} else {
 			rawTaken = s.rawKey(platform.RawKeyPressed, wp, lp, physical, modifiers)
 			s.keyTaken = rawTaken
@@ -1058,7 +1058,7 @@ func (s *surface) message(hwnd uintptr, m uint32, wp, lp uintptr) (uintptr, bool
 		rawTaken := false
 		k, physical, ok := keyAndPosition(wp, lp, true, modifiers)
 		if ok {
-			s.send(platform.SurfaceEvent{Kind: platform.KeyReleased, Key: k, PhysicalKey: physical, Code: keyCode(wp, lp), Mods: modifiers})
+			s.send(platform.SurfaceEvent{Kind: platform.KeyReleased, Key: k, PhysicalKey: physical, Code: keyCode(wp, lp), Keypad: keypadVK(wp), Mods: modifiers})
 		} else if wp == vkProcessKey && lp&(1<<24) == 0 {
 			// The input method took the release of a key the content got
 			// pressed, as it began composing while the key was held: the
@@ -1233,6 +1233,10 @@ func keyAndPosition(vk, lp uintptr, release bool, modifiers platform.Modifiers) 
 	return k, physical, true
 }
 
+// keypadVK reports whether a virtual key is of the numeric keypad, with
+// NumLock on: VK_NUMPAD0 to VK_DIVIDE (SurfaceEvent.Keypad).
+func keypadVK(vk uintptr) bool { return vk >= 0x60 && vk <= 0x6F }
+
 // vkKey maps a virtual key code to the key it stands for.
 func vkKey(vk uintptr) platform.Key {
 	switch {
@@ -1278,7 +1282,7 @@ func vkKey(vk uintptr) platform.Key {
 		return platform.KeyDown
 	case 0xBD, 0x6D:
 		return platform.KeyMinus
-	case 0xBB:
+	case 0xBB, 0x6B: // the keypad's plus, as Ctrl+= zooms in
 		return platform.KeyEqual
 	case 0xBC:
 		return platform.KeyComma

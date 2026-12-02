@@ -644,6 +644,11 @@ type SurfaceEvent struct {
 	// of the modifiers told apart; CodeUnknown where the backend does not
 	// report it. KeyPressed, KeyReleased and the raw keys have it.
 	Code   KeyCode
+	// Keypad marks a key of the numeric keypad: its digits come as Key0
+	// to Key9, as the row over the letters types them, its minus, point
+	// and slash as KeyMinus, KeyPeriod and KeySlash, its plus as KeyEqual.
+	// A global shortcut tells them apart (accelerator Num1, NumAdd).
+	Keypad bool
 	Mods   Modifiers
 	Repeat bool
 	// Handled, where a backend sets it on KeyPressed, is set to whether

@@ -1400,7 +1400,62 @@ func initSurfaceCallbacks() {
 	})
 	cbSurfaceKey = purego.NewCallback(func(widget, event, data ptr) bool {
 		s := b().surfaceOf(data)
-		return s != nil && s.keyEvent(event)
+		if s == nil {
+			return false
+		}
+		kind := platform.KeyPressed
+		if field[int32](event, 0) == 9 { // GDK_KEY_RELEASE
+			kind = platform.KeyReleased
+		} else {
+			s.clientComposition.Reset()
+			if s.lastKey != 0 {
+				gdkEventFree(s.lastKey)
+			}
+			s.lastKey = gdkEventCopy(event)
+		}
+		if s.rawInput() {
+			if kind == platform.KeyPressed {
+				defer s.typed(event)
+			}
+		} else if s.textInput && gtkIMContextFilterKeypress(s.im, event) {
+			return true
+		}
+		// A modifier key on its own: the state is the one before the
+		// event, so the key's own bit goes in or out.
+		if bit := modifierKeyval(field[uint32](event, 28)); bit != 0 {
+			state := gdkMods(field[uint32](event, 24))
+			if kind == platform.KeyPressed {
+				state |= bit
+			} else {
+				state &^= bit
+			}
+			s.send(platform.SurfaceEvent{Kind: platform.ModifiersChanged, Mods: state})
+			return false
+		}
+		keyval := field[uint32](event, 28)
+		k := keyvalKey(keyval)
+		keypad := keyval >= 0xffaa && keyval <= 0xffb9 // KP_Multiply to KP_9
+		mods := gdkMods(field[uint32](event, 24))
+		physical := eventPhysicalKey(event)
+		// A key the layout types no US key for, as S on a Cyrillic layout,
+		// still reaches shortcuts by its position.
+		// A release is sent whatever the modifiers held now, so that a press
+		// sent as a chord is let go of even after Ctrl was.
+		if k == platform.KeyUnknown {
+			switch {
+			case kind == platform.KeyReleased && physical != platform.KeyUnknown:
+				s.send(platform.SurfaceEvent{Kind: kind, PhysicalKey: physical, Mods: mods})
+				return false
+			case !platform.KeyByPosition(k, physical, mods):
+				return false
+			}
+		}
+		if kind == platform.KeyPressed {
+			s.pressing = event
+			defer func() { s.pressing = 0 }()
+		}
+		s.send(platform.SurfaceEvent{Kind: kind, Key: k, PhysicalKey: physical, Keypad: keypad, Mods: mods})
+		return true
 	})
 	cbSurfaceFocusIn = purego.NewCallback(func(widget, event, data ptr) bool {
 		if s := b().surfaceOf(data); s != nil {
