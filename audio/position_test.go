@@ -67,14 +67,14 @@ func TestPositionPlaysOutPause(t *testing.T) {
 	atFrame(t, p, 12000-heldFrames, "2000 frames after Pause")
 	// It faded out over rampFrames after the pause.
 	render(2 * heldFrames)
-	atFrame(t, p, 10000+rampFrames, "played out")
+	atFrame(t, p, 10000+int64(rampFrames), "played out")
 	render(1000)
-	atFrame(t, p, 10000+rampFrames, "paused, played out")
+	atFrame(t, p, 10000+int64(rampFrames), "paused, played out")
 	p.Play()
 	render(heldFrames - 100)
-	atFrame(t, p, 10000+rampFrames, "before playing again is heard")
+	atFrame(t, p, 10000+int64(rampFrames), "before playing again is heard")
 	render(600)
-	atFrame(t, p, 10000+rampFrames+500, "500 frames into playing again")
+	atFrame(t, p, 10000+int64(rampFrames)+500, "500 frames into playing again")
 }
 
 // With a speed, what the device holds is that many more frames of the

@@ -5,7 +5,6 @@ package audio
 import (
 	"errors"
 	"fmt"
-	"runtime"
 	"syscall"
 	"time"
 	"unsafe"
@@ -34,6 +33,7 @@ var (
 	procCoCreateInstance      = ole32.NewProc("CoCreateInstance")
 	procCoTaskMemFree         = ole32.NewProc("CoTaskMemFree")
 	procCreateEventW          = kernel32.NewProc("CreateEventW")
+	procWaitForSingleObject   = kernel32.NewProc("WaitForSingleObject")
 	procCloseHandle           = kernel32.NewProc("CloseHandle")
 	comInitialized            bool
 	errDefaultDeviceChanged   = errors.New("audio: the default output changed")
@@ -70,26 +70,17 @@ const (
 )
 
 // comCall calls method i of the COM interface obj. Pointers converted to
-// uintptr in the call stay valid until it returns (go:uintptrescapes),
-// which moves what they point to, and args, to the heap: write calls
-// syscall.SyscallN and method instead.
+// uintptr in the call stay valid until it returns (go:uintptrescapes).
 //
 //go:uintptrescapes
 func comCall(obj uintptr, i int, args ...uintptr) uintptr {
+	vtbl := *(*uintptr)(native(obj))
+	fn := *(*uintptr)(unsafe.Add(native(vtbl), i*int(unsafe.Sizeof(uintptr(0)))))
 	var a [16]uintptr
 	a[0] = obj
 	n := copy(a[1:], args)
-	r, _, _ := syscall.SyscallN(method(obj, i), a[:n+1]...)
+	r, _, _ := syscall.SyscallN(fn, a[:n+1]...)
 	return r
-}
-
-// method returns the address of method i of the COM interface obj, to
-// call with syscall.SyscallN, obj first. SyscallN keeps pointers
-// converted to uintptr in its call valid without moving them to the heap
-// (go:uintptrkeepalive), so such a call allocates nothing.
-func method(obj uintptr, i int) uintptr {
-	vtbl := *(*uintptr)(native(obj))
-	return *(*uintptr)(unsafe.Add(native(vtbl), i*int(unsafe.Sizeof(uintptr(0)))))
 }
 
 // native converts a native address to a pointer.
@@ -115,6 +106,18 @@ type wasapiDevice struct {
 	checked                    time.Time
 	want                       string // the output asked for, "" for the default
 	fellBack                   bool   // the default, while the one asked for is gone
+
+	rate        int // frames a second the mixer mixes at for the device
+	writeFrames int // frames a write takes: 10 ms
+
+	// The device to itself (SetExclusive): in its format, pcm, into which
+	// writes encode, with noise the dither's state. Shared, shared is why
+	// although exclusive was asked for, and mix what the system mixes at.
+	exclusive bool
+	pcm       pcmFormat
+	noise     uint32
+	shared    error
+	mix       mixInfo
 }
 
 // defaultID returns the endpoint ID of the default output.
@@ -141,11 +144,8 @@ func defaultID(enumerator uintptr) (string, error) {
 
 func openDevice(ahead time.Duration) (device, int, error) {
 	if !comInitialized {
-		// COM is initialized per thread: run's goroutine keeps this one.
-		runtime.LockOSThread()
 		// S_FALSE, already initialized, succeeds as well.
 		if hr, _, _ := procCoInitializeEx.Call(0, coinitMultithreaded); failed(hr) {
-			runtime.UnlockOSThread()
 			return nil, 0, hresult("CoInitializeEx", hr)
 		}
 		comInitialized = true
@@ -165,7 +165,7 @@ func openDevice(ahead time.Duration) (device, int, error) {
 		d.close()
 		return nil, 0, err
 	}
-	return d, windowsFrames, nil
+	return d, d.writeFrames, nil
 }
 
 // open opens the output of the endpoint ID want, or the default for "".
@@ -200,9 +200,24 @@ func (d *wasapiDevice) open(ahead time.Duration, want string) error {
 		}
 		d.id = id
 	}
-	if hr := comCall(dev, 3, uintptr(unsafe.Pointer(&iidIAudioClient)), clsctxAll, 0, uintptr(unsafe.Pointer(&d.client))); failed(hr) {
-		return hresult("IMMDevice.Activate", hr)
+	setOpenDevice(d.id)
+	if ex, rate := wanted(); ex {
+		err := d.initExclusive(dev, ahead, rate)
+		if err == nil {
+			err = d.start()
+			// A write fits the device twice over, however little it holds.
+			d.writeFrames = max(min(d.writeFrames, int(d.frames)/2), 1)
+			return err
+		}
+		// Shared, as without, saying why.
+		d.shared = err
+		release(d.client)
+		d.client = 0
 	}
+	if err := d.activate(dev); err != nil {
+		return err
+	}
+	d.mix = mixFormat(d.client)
 	f := waveFormatExtensible{
 		formatTag:      waveFormatExtensibleTag,
 		channels:       channels,
@@ -224,12 +239,6 @@ func (d *wasapiDevice) open(ahead time.Duration, want string) error {
 	if hr := comCall(d.client, 3, audclntShareModeShared, flags, duration, 0, uintptr(unsafe.Pointer(&f)), 0); failed(hr) {
 		return hresult("IAudioClient.Initialize", hr)
 	}
-	if hr := comCall(d.client, 4, uintptr(unsafe.Pointer(&d.frames))); failed(hr) {
-		return hresult("IAudioClient.GetBufferSize", hr)
-	}
-	if hr := comCall(d.client, 14, uintptr(unsafe.Pointer(&iidIAudioRenderClient)), uintptr(unsafe.Pointer(&d.render))); failed(hr) {
-		return hresult("IAudioClient.GetService", hr)
-	}
 	ev, _, err := procCreateEventW.Call(0, 0, 0, 0)
 	if ev == 0 {
 		return fmt.Errorf("audio: CreateEvent failed: %v", err)
@@ -238,6 +247,26 @@ func (d *wasapiDevice) open(ahead time.Duration, want string) error {
 	if hr := comCall(d.client, 13, d.event); failed(hr) {
 		return hresult("IAudioClient.SetEventHandle", hr)
 	}
+	d.rate, d.writeFrames = sampleRate, windowsFrames
+	return d.start()
+}
+
+// activate activates an audio client of dev.
+func (d *wasapiDevice) activate(dev uintptr) error {
+	if hr := comCall(dev, 3, uintptr(unsafe.Pointer(&iidIAudioClient)), clsctxAll, 0, uintptr(unsafe.Pointer(&d.client))); failed(hr) {
+		return hresult("IMMDevice.Activate", hr)
+	}
+	return nil
+}
+
+// start starts the client initialized.
+func (d *wasapiDevice) start() error {
+	if hr := comCall(d.client, 4, uintptr(unsafe.Pointer(&d.frames))); failed(hr) {
+		return hresult("IAudioClient.GetBufferSize", hr)
+	}
+	if hr := comCall(d.client, 14, uintptr(unsafe.Pointer(&iidIAudioRenderClient)), uintptr(unsafe.Pointer(&d.render))); failed(hr) {
+		return hresult("IAudioClient.GetService", hr)
+	}
 	if hr := comCall(d.client, 10); failed(hr) {
 		return hresult("IAudioClient.Start", hr)
 	}
@@ -245,14 +274,25 @@ func (d *wasapiDevice) open(ahead time.Duration, want string) error {
 	return nil
 }
 
+func (d *wasapiDevice) outputFormat() (Format, int, int64) {
+	if d.exclusive {
+		f := d.pcm
+		return Format{Rate: d.rate, Bits: f.valid, Float: f.float, Channels: f.channels, Exclusive: true}, d.rate, int64(d.frames)
+	}
+	f := Format{Rate: sampleRate, Bits: 32, Float: true, Channels: channels, Shared: d.shared}
+	if d.mix.rate > 0 {
+		// What the system's mixer plays at: what the device is heard at.
+		f.Rate, f.Bits, f.Float, f.Channels = d.mix.rate, d.mix.valid, d.mix.float, d.mix.channels
+	}
+	return f, sampleRate, int64(d.frames)
+}
+
 func (d *wasapiDevice) write(samples []float32) error {
 	n := uint32(len(samples) / channels)
 	deadline := time.Now().Add(time.Second)
-	// Called on every write: through syscall.SyscallN, not comCall, so
-	// padding and data stay on the stack.
 	for {
 		var padding uint32
-		if hr, _, _ := syscall.SyscallN(method(d.client, 6), d.client, uintptr(unsafe.Pointer(&padding))); failed(hr) {
+		if hr := comCall(d.client, 6, uintptr(unsafe.Pointer(&padding))); failed(hr) {
 			return hresult("IAudioClient.GetCurrentPadding", hr)
 		}
 		if padding <= d.frames && d.frames-padding >= n {
@@ -261,14 +301,25 @@ func (d *wasapiDevice) write(samples []float32) error {
 		if time.Now().After(deadline) {
 			return errAudioClientUnresponded
 		}
-		syscall.WaitForSingleObject(syscall.Handle(d.event), 100)
+		if d.exclusive {
+			// No event in exclusive push mode: wait for what is missing to
+			// play out, as the device plays it.
+			missing := int64(n) - int64(d.frames-min(padding, d.frames))
+			time.Sleep(max(frames(missing, d.rate), time.Millisecond))
+		} else {
+			procWaitForSingleObject.Call(d.event, 100)
+		}
 	}
-	var data unsafe.Pointer
-	if hr, _, _ := syscall.SyscallN(method(d.render, 3), d.render, uintptr(n), uintptr(unsafe.Pointer(&data))); failed(hr) {
+	var p unsafe.Pointer
+	if hr := comCall(d.render, 3, uintptr(n), uintptr(unsafe.Pointer(&p))); failed(hr) {
 		return hresult("IAudioRenderClient.GetBuffer", hr)
 	}
-	copy(unsafe.Slice((*float32)(data), len(samples)), samples)
-	if hr, _, _ := syscall.SyscallN(method(d.render, 4), d.render, uintptr(n), 0); failed(hr) {
+	if d.exclusive {
+		d.pcm.encode(unsafe.Slice((*byte)(p), int(n)*d.pcm.frameBytes()), samples, &d.noise)
+	} else {
+		copy(unsafe.Slice((*float32)(p), len(samples)), samples)
+	}
+	if hr := comCall(d.render, 4, uintptr(n), 0); failed(hr) {
 		return hresult("IAudioRenderClient.ReleaseBuffer", hr)
 	}
 	// Another output asked for (SetOutput) opens at once.

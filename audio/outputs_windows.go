@@ -28,10 +28,10 @@ type propertyKey struct {
 // propVariant is a PROPVARIANT: its type, then its value, a pointer for
 // the strings asked for here.
 type propVariant struct {
-	vt       uint16
-	_        [3]uint16
-	val      uintptr
-	_        uintptr
+	vt  uint16
+	_   [3]uint16
+	val uintptr
+	_   uintptr
 }
 
 // listOutputs lists the active render endpoints, on a thread of its own in

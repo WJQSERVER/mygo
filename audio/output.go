@@ -71,18 +71,28 @@ func run() {
 		}
 		lat := outputLatency()
 		dev, n, err := openOutput(lat.ahead())
+		rate := sampleRate
 		if err != nil {
 			setErr(err)
 			dev, n = newNullDevice(err != errUnsupported), nullFrames
 			// It holds nothing: what it takes is heard as it takes it.
-			setHeld(0)
+			setOutput(rate, 0)
+			setOpenFormat(Format{}, false)
 		} else {
 			setErr(nil)
-			setHeld(int64(lat.ahead() * sampleRate / time.Second))
+			f := Format{Rate: sampleRate, Bits: 32, Float: true, Channels: channels}
+			hold := int64(lat.ahead() * sampleRate / time.Second)
+			if fd, ok := dev.(formatted); ok {
+				f, rate, hold = fd.outputFormat()
+			} else if ex, _ := wanted(); ex {
+				f.Shared = errNoExclusive
+			}
+			setOutput(rate, hold)
+			setOpenFormat(f, true)
 		}
 		buf := make([]float32, n*channels)
 		idle := time.Duration(0)
-		per := frames(int64(n), sampleRate)
+		per := frames(int64(n), rate)
 		for {
 			busy, ok := mixFor(buf, lat)
 			if !ok {
@@ -102,6 +112,7 @@ func run() {
 			}
 		}
 		dev.close()
+		setOpenFormat(Format{}, false)
 	}
 }
 

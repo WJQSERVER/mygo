@@ -16,12 +16,14 @@ var (
 	held    int64
 )
 
-// setHeld tells the mixer that a device opened which holds n frames ahead
-// of what is heard, and none of what was mixed before.
-func setHeld(n int64) {
+// setOutput tells the mixer that a device opened which plays rate frames a
+// second and holds n frames ahead of what is heard, and none of what was
+// mixed before.
+func setOutput(rate int, n int64) {
 	mu.Lock()
 	defer mu.Unlock()
 	if !testMode {
+		setRateLocked(rate)
 		held, unheard = n, 0
 	}
 }
@@ -30,8 +32,25 @@ func setHeld(n int64) {
 // are.
 func heard() int64 { return mixed - unheard }
 
-// rampFrames is how long volume changes, fades in and fades out take: 5 ms.
-const rampFrames = sampleRate / 200
+// rampFrames is how long volume changes, fades in and fades out take, 5 ms,
+// and declickFrames how long the tail of a stream running late lasts, and
+// its fade back in: 3 ms, too short to hear as anything but softness. Both
+// are frames of the output, under mu.
+var (
+	rampFrames    = sampleRate / 200
+	declickFrames = sampleRate * 3 / 1000
+)
+
+// setRateLocked has the mixer mix at rate frames a second. The caller
+// holds mu.
+func setRateLocked(rate int) {
+	if rate <= 0 {
+		return
+	}
+	outRate = rate
+	rampFrames = max(rate/200, 1)
+	declickFrames = max(rate*3/1000, 1)
+}
 
 // A source gives a voice its frames. Its methods run under mu and never
 // block.
@@ -332,7 +351,7 @@ func (v *voice) retarget(t [4]float32) {
 	}
 	v.target = t
 	for i := range t {
-		v.step[i] = (t[i] - v.gain[i]) / rampFrames
+		v.step[i] = (t[i] - v.gain[i]) / float32(rampFrames)
 	}
 	v.rampLeft = rampFrames
 }
@@ -351,10 +370,10 @@ func (v *voice) mix(out []float32, master float64, at, heard int64) bool {
 // through its source for, and whether it is still active.
 func (v *voice) play(out []float32, master float64) (int, bool) {
 	v.retarget(v.gains(master))
-	step := v.rate / sampleRate * v.speed
+	step := v.rate / float64(outRate) * v.speed
 	if v.st != nil && v.st.on {
 		// Stretched to the speed already.
-		step = v.rate / sampleRate
+		step = v.rate / float64(outRate)
 	}
 	// The spline reaches 2 frames ahead, the sinc further the faster.
 	reach := 2
@@ -420,11 +439,7 @@ func (v *voice) play(out []float32, master float64) (int, bool) {
 }
 
 // declickFrames is how long the tail of a stream running late lasts, and
-// its fade back in: 3 ms, too short to hear as anything but softness.
-const declickFrames = sampleRate * 3 / 1000
-
-// lateTail adds to out, from where the voice ran late, what is left of
-// its tail: from the last frame it gave down to silence.
+// its fade back in: 3 ms of the output's frames, under mu (mixer.go).
 func (v *voice) lateTail(out []float32) {
 	if !v.late {
 		v.late, v.tailLeft, v.backLeft = true, declickFrames, 0
@@ -432,7 +447,7 @@ func (v *voice) lateTail(out []float32) {
 	}
 	for i := 0; i+1 < len(out) && v.tailLeft > 0; i += 2 {
 		v.tailLeft--
-		f := float32(v.tailLeft) / declickFrames
+		f := float32(v.tailLeft) / float32(declickFrames)
 		out[i] += v.last[0] * f
 		out[i+1] += v.last[1] * f
 	}

@@ -30,7 +30,9 @@ import (
 	"time"
 )
 
-// The output's format: every player is resampled to it.
+// The output's format: every player is resampled to it. sampleRate is the
+// rate it plays at but where it takes its device for itself (SetExclusive),
+// at the rate SetRate asks for, which outRate is then.
 const (
 	sampleRate = 48000
 	channels   = 2
@@ -38,6 +40,9 @@ const (
 
 // mu guards the voices playing and the state of every player.
 var mu sync.Mutex
+
+// outRate is the rate the output plays at now, under mu.
+var outRate = sampleRate
 
 // A Decoder decodes audio as interleaved float32 samples in [-1, 1], one
 // per channel for each frame. Formats registered with RegisterFormat
