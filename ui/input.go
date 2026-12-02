@@ -5,6 +5,7 @@ import (
 	"runtime"
 	"slices"
 	"time"
+	"unicode"
 
 	"github.com/egoist/mygo/internal/platform"
 )
@@ -77,9 +78,9 @@ func (rt *engine) event(ev platform.SurfaceEvent) (taken bool) {
 	if rt.insp.pointer(rt, ev, x, y) {
 		return true
 	}
-	if ev.Touch && touchInput != nil {
+	if touch := touchFuncs.Load(); ev.Touch && touch != nil {
 		x, y = rt.aimTouch(ev.Kind, x, y)
-		if touchInput(rt, ev, x, y) {
+		if touch.input(rt, ev, x, y) {
 			return false
 		}
 	}
@@ -91,7 +92,9 @@ func (rt *engine) event(ev platform.SurfaceEvent) (taken bool) {
 	case platform.SurfaceFrame:
 		rt.surfaceFrame()
 	case platform.SurfaceResize:
-		rt.requestFrame()
+		// A native layout can resize the surface while a frame is building.
+		// The replacement frame must survive requestFrame's inFrame guard.
+		rt.changed()
 	case platform.SurfaceShown:
 		// A video goes on from where it stood out of sight.
 		rt.shown = rt.now()
@@ -618,7 +621,7 @@ func (rt *engine) pointerDown(x, y float32, button int, mods Modifiers, clicks i
 		newFocus := uint64(0)
 		if focus != nil {
 			newFocus = focus.id
-			if rt.touch.down && focus.textClient != nil {
+			if rt.touch.down && (focus.textClient != nil || focus.softKeys && focus.flags&flagTypeSelect != 0) {
 				rt.ime.show++
 			}
 		}
@@ -639,6 +642,15 @@ func (rt *engine) pointerDown(x, y float32, button int, mods Modifiers, clicks i
 		h.pressX, h.pressY = h.local(x, y)
 		h.drag.reset(rt.now(), x, y)
 		return
+	}
+	if button == 0 && clicks == 1 && target != nil && target.passClick {
+		// The first click on an EditableText outside a list goes where it
+		// would on a Text, to a card around it that takes clicks; counted
+		// as the text's, the next press makes the text's double click.
+		// With nothing around that takes it, the text keeps its click.
+		if o := rt.interactiveAround(chain, target); o != nil {
+			target = o
+		}
 	}
 	if button == 1 && rt.menuPress(chain, x, y) {
 		return
@@ -746,6 +758,20 @@ func (rt *engine) pointerCancel(button int) {
 		return
 	}
 	rt.pointerUp(button, 0, true)
+}
+
+// interactiveAround returns the first interactive element of chain, from
+// the innermost out, around s, or nil.
+func (rt *engine) interactiveAround(chain []uint64, s *state) *state {
+	around := false
+	for _, id := range chain {
+		if id == s.id {
+			around = true
+		} else if o := rt.states[id]; around && o != nil && o.flags&interactive != 0 {
+			return o
+		}
+	}
+	return nil
 }
 
 // countPress counts the backend's n-th quick press from the first on the
@@ -1196,7 +1222,11 @@ func (rt *engine) keyDownPhysical(mods Modifiers, key, physical Key, code KeyCod
 	}
 	if h := rt.focusHandler(); h != nil && !rt.claimed(k) && rt.deliver(h, InputEvent{Kind: InputKeyDown, Key: key, PhysicalKey: physical, Code: code, Mods: mods, Repeat: repeat}) {
 		rt.blinkStart = rt.now()
-		rt.keyHandled = true
+		// An element taking text itself (TextCaret), as a terminal, takes
+		// the keys that type to wait for their text, which the input
+		// method brings after them as InputText: kept to type, as a text
+		// input keeps them. It drops the text of one it acted on itself.
+		rt.keyHandled = !(typesText(k) && h.editor == nil && h.takesText)
 		return true
 	}
 	if s := rt.states[rt.focused]; s != nil && s.editor != nil && s.editor.onTextKey != nil && s.flags&flagEditable != 0 &&
@@ -1211,7 +1241,8 @@ func (rt *engine) keyDownPhysical(mods Modifiers, key, physical Key, code KeyCod
 	if (key == KeyContextMenu && mods == 0 || key == KeyF10 && mods == Shift) && !rt.claimed(k) && rt.menuKey() {
 		return false
 	}
-	if s := rt.states[rt.focused]; s != nil && s.editor != nil && s.flags&(flagEditable|flagSelectable) != 0 && s.editor.wants(k) &&
+	if s := rt.states[rt.focused]; s != nil && s.editor != nil && s.flags&(flagEditable|flagSelectable) != 0 &&
+		(s.editor.wants(k) || s.editor.takesUnclaimed(k) && !rt.claimed(k)) &&
 		!(k.mods == Cmd && k.key == KeyC && rt.copiesNothing(s)) {
 		if rt.textSelectionKey(s, k) {
 			rt.requestFrame()
@@ -1225,18 +1256,14 @@ func (rt *engine) keyDownPhysical(mods Modifiers, key, physical Key, code KeyCod
 		return true
 	}
 	if s := rt.states[rt.focused]; s != nil && s.flags&flagTypeSelect != 0 && !rt.claimed(k) {
-		// The first letters of a row of a list: they add up while typed
-		// quickly enough, with spaces once the first came.
-		now := rt.now()
-		if now.Sub(s.typedAt) >= typePause {
-			s.typed = ""
-		}
-		if r, ok := typedRune(mods, key); ok && (r != ' ' || s.typed != "") {
-			s.typed += string(r)
-			s.typedAt = now
-			s.markTyping()
-			rt.requestFrame()
-			return false
+		if r, ok := typedRune(mods, key); ok {
+			if rt.ime.state.Active && rt.softKeysFocused() == s {
+				// It takes the text the key types, which comes next.
+				return false
+			}
+			if rt.typeSelect(s, r) {
+				return false
+			}
 		}
 	}
 	if !rt.claimedBy(k, false) && rt.groupKey(mods, key) {
@@ -1315,6 +1342,35 @@ func (rt *engine) spaceReleased() {
 // one starts anew.
 const typePause = time.Second
 
+// typeSelect types r into s, a type-select element (flagTypeSelect): the
+// first letters of a row of a list add up while typed quickly enough,
+// with spaces once the first came. It reports whether s took r.
+func (rt *engine) typeSelect(s *state, r rune) bool {
+	now := rt.now()
+	if now.Sub(s.typedAt) >= typePause {
+		s.typed = ""
+	}
+	if r == ' ' && s.typed == "" {
+		return false
+	}
+	s.typed += string(r)
+	s.typedAt = now
+	s.markTyping()
+	rt.requestFrame()
+	return true
+}
+
+// softKeysFocused returns the focused element if it takes an on-screen
+// keyboard's text as typed keys (softKeys) now, a finger having focused
+// it, or nil.
+func (rt *engine) softKeysFocused() *state {
+	s := rt.states[rt.focused]
+	if s == nil || !s.softKeys || s.flags&flagTypeSelect == 0 || s.flags&flagDisabled != 0 || !rt.lastPointerTouch || !rt.windowFocus() {
+		return nil
+	}
+	return s
+}
+
 // typedRune returns the letter, digit or space a key types without
 // modifiers but Shift, in lowercase, for choosing a row by its text.
 func typedRune(mods Modifiers, key Key) (rune, bool) {
@@ -1327,6 +1383,26 @@ func typedRune(mods Modifiers, key Key) (rune, bool) {
 		return '0' + rune(key-Key0), true
 	case key == KeySpace:
 		return ' ', true
+	}
+	return 0, false
+}
+
+// textRune returns the rune an on-screen keyboard's r types as a key
+// would (typedRune): a letter in lower case, a digit of any script as an
+// ASCII one, as ٣ for 3, or a space.
+func textRune(r rune) (rune, bool) {
+	switch {
+	case r == ' ':
+		return r, true
+	case unicode.IsLetter(r):
+		return unicode.ToLower(r), true
+	case unicode.IsDigit(r):
+		// Unicode's decimal digits come in runs of ten, from zero up.
+		zero := r
+		for unicode.IsDigit(zero - 1) {
+			zero--
+		}
+		return '0' + (r-zero)%10, true
 	}
 	return 0, false
 }
@@ -1563,6 +1639,16 @@ func (rt *engine) editEvent(ev editEvent) bool {
 			return true
 		}
 	}
+	if s := rt.softKeysFocused(); s != nil && ev.kind == editInsert {
+		// An on-screen keyboard's text types as its keys would.
+		took := false
+		for _, r := range ev.text {
+			if r, ok := textRune(r); ok {
+				took = rt.typeSelect(s, r) || took
+			}
+		}
+		return took
+	}
 	h := rt.focusHandler()
 	if h == nil && ev.kind == editInsert {
 		if s := rt.states[rt.focused]; s != nil && s.editor == nil && s.input != nil && s.takesText && s.flags&flagDisabled == 0 {
@@ -1692,10 +1778,15 @@ func (rt *engine) updateTextInput() {
 			r := transformRect(s.world, Rect{X: s.x, Y: s.y, W: 1, H: s.h})
 			t.Caret = rt.toWindow(platform.RectF{X: float64(r.X), Y: float64(r.Y), W: float64(r.W), H: float64(r.H)})
 		}
-	} else if s != nil && s.editor == nil && s.input != nil && s.takesText && rt.windowFocus() {
+	} else if s != nil && s.editor == nil && s.input != nil && s.takesText && s.flags&flagDisabled == 0 && rt.windowFocus() {
 		// An element taking text itself: no text around the caret.
 		t.Active, t.NoInputMethod = true, s.noIME
 		r := transformRect(s.world, Rect{s.x + s.caret.X, s.y + s.caret.Y, s.caret.W, s.caret.H})
+		t.Caret = rt.toWindow(platform.RectF{X: float64(r.X), Y: float64(r.Y), W: float64(r.W), H: float64(r.H)})
+	} else if s := rt.softKeysFocused(); s != nil {
+		// Keys typed on an on-screen keyboard, nothing composed.
+		t.Active, t.NoInputMethod = true, true
+		r := transformRect(s.world, Rect{s.x, s.y, s.w, s.h})
 		t.Caret = rt.toWindow(platform.RectF{X: float64(r.X), Y: float64(r.Y), W: float64(r.W), H: float64(r.H)})
 	}
 	if t.Active {
@@ -1961,8 +2052,10 @@ func (e *node) Focused() bool {
 	if e.hasState() && e.c.rt.insp.isForced(e.id, forceFocus|forceFocusVisible) {
 		return true
 	}
-	if e != nil && e.focusTo != nil {
-		return e.focusTo.Focused()
+	if e != nil {
+		if f := e.resolve(e.focusTo); f != nil {
+			return f.Focused()
+		}
 	}
 	return e.hasState() && e.c.rt.focused == e.id && e.c.rt.windowFocus()
 }
@@ -1984,7 +2077,7 @@ func (e *node) FocusWithin() bool {
 	}
 	rt := e.c.rt
 	rt.withinRead = true
-	if rt.insp.isForced(e.id, forceFocusWithin) {
+	if rt.insp.isForced(e.id, forceFocusWithin) || e.Focused() {
 		return true
 	}
 	for s := rt.states[rt.focused]; s != nil; s = rt.states[s.parent] {
@@ -2001,10 +2094,11 @@ func (e *node) FocusWithin() bool {
 // Focus gives the element the keyboard focus. Called in every frame, it
 // keeps it there; AutoFocus gives it once. A field around an input, as
 // SearchField's, gives it to its input, where typing goes. When the focus
-// moves to it, it scrolls the containers around it as little as shows it,
-// as Tab does and the web's focus() does; ScrollIntoView lines it up
-// otherwise. While a pointer button is held it scrolls nothing: what a
-// press focuses, as the line a grip moves, is under the pointer.
+// moves to it, it scrolls the containers around it as little as shows it
+// with room for its focus ring, as Tab does and the web's focus() does;
+// ScrollIntoView lines it up otherwise. While a pointer button is held it
+// scrolls nothing: what a press focuses, as the line a grip moves, is
+// under the pointer.
 //
 // Its options, as the web's focus() options, keep the scroll where the
 // user left it: the focus returned to a cell of a grid when a dialog
@@ -2037,9 +2131,11 @@ type FocusOptions struct {
 // control focuses it where the user scrolled it, as on the web, and so does
 // the focus a page or a transition gives back.
 func (e *node) focus(reveal bool) {
-	if e != nil && e.focusTo != nil {
-		e.focusTo.focus(reveal)
-		return
+	if e != nil {
+		if f := e.resolve(e.focusTo); f != nil {
+			f.focus(reveal)
+			return
+		}
 	}
 	if !e.hasState() {
 		return

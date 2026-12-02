@@ -311,6 +311,13 @@ export default defineConfig({
 
 `mygo dev` 不带上扩展，所以开发应用不会在“共享”菜单中再添一份。构建出的应用运行过一次后，`pluginkit -m -i com.example.app.share` 可以查看 macOS 是否找到了扩展。
 
+### Mac App Store
+
+App Review 可能会拒绝使用私有 API 的应用。MyGo 只在应用设置了某些选项时才会调用 AppKit 的少数私有方法，所以面向 Mac App Store 的应用不要使用这些选项：
+
+- 带标题栏窗口上的 `WindowOptions.CornerRadius`，这种窗口的圆角由 AppKit 绘制：MyGo 会覆盖 AppKit 窗口框架的私有方法 `_getCachedWindowCornerRadii`、`_getCachedDefaultWindowCornerRadius` 和 `_adjustedCornerRadii:`，这些覆盖所在的类只在创建第一个带圆角半径的标题栏窗口时才定义。无边框窗口的 `CornerRadius` 只用公开 API；不给任何带标题栏的窗口设置半径的应用不会定义这些类，不过这些方法的名称仍然在它的可执行文件中。
+- `Window.SetActiveAppearance(true)`，它通过一个 AppKit 私有调用让窗口保持活动外观（见[尺寸、位置和状态](windows.md#尺寸位置和状态)）。
+
 ## Windows
 
 可执行文件包含图标、版本信息和应用清单（启用逐显示器 DPI 感知及现代控件），运行时不显示控制台窗口。可以在主包中放入自己的 `.syso` 文件来替换这些内容。
@@ -349,7 +356,7 @@ export default defineConfig({
 
 ### 安装程序钩子
 
-`windows.installerInclude` 向安装程序添加应用自己的步骤：一个相对于项目目录的 NSIS 脚本，安装程序会在 MUI2.nsh 及其语言之后包含它，就像 electron-builder 的 `include`。它定义的宏中，`customInstall` 在安装结束时运行，此时应用的文件已在 `$INSTDIR` 中；`customUnInstall` 在卸载时运行，在卸载程序移除 `$INSTDIR` 之前；`customInit` 在 `.onInit` 中运行，也就是安装程序启动时，例如在安装任何东西之前检查应用需要什么。脚本没有定义的宏会被跳过；脚本不存在时，`mygo build` 会停止。
+`windows.installerInclude` 向安装程序添加应用自己的步骤：一个相对于项目目录的 NSIS 脚本，安装程序会在 MUI2.nsh 及其语言之后包含它，就像 electron-builder 的 `include`。它定义的宏中，`customInstall` 在安装结束时运行，此时应用的文件已在 `$INSTDIR` 中；`customUnInstallBefore` 在卸载开始时运行，此时应用已关闭，卸载程序还没有删除快捷方式、注册表键和文件关联，例如趁安装仍完整时注销[包标识](configuration.md#windows)；`customUnInstall` 在卸载时运行，在卸载程序移除 `$INSTDIR` 之前；`customInit` 在 `.onInit` 中运行，也就是安装程序启动时，例如在安装任何东西之前检查应用需要什么。脚本没有定义的宏会被跳过；脚本不存在时，`mygo build` 会停止。
 
 ```ts
 export default defineConfig({

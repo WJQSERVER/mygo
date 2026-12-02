@@ -2,6 +2,7 @@ package richtext
 
 import (
 	"slices"
+	"strings"
 	"time"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -85,6 +86,14 @@ type EditorOptions struct {
 	// short of its text and it scrolls a little itself. The editor still
 	// scrolls to keep the caret in view, and with the wheel.
 	NoScrollbar bool
+	// HideMarker is given paragraph p (from 0) of a list, and its style, and
+	// reports whether the editor leaves its marker, a bullet, a number or
+	// a task's box, unpainted, as an app draws the markers of some lists
+	// itself. The marker's room is kept, and a click on a task's box still
+	// checks it. An app that painted over the editor's marker instead
+	// covered it with a color of its own, which shows on a background that
+	// is not one color, as a window's translucent one.
+	HideMarker func(p int, style ParagraphStyle) bool
 }
 
 // Editor creates an editor of doc's attributed text, as NSTextView edits
@@ -161,10 +170,13 @@ type view struct {
 	// below the anchor's, or, while anchorText, the view keeps the
 	// anchor's first line where it was when its text was at anchorY in
 	// the content (the caret's paragraph, while the editor is focused).
-	anchor      int
-	anchorOff   float64
-	anchorText  bool
-	anchorY     float64
+	anchor     int
+	anchorOff  float64
+	anchorText bool
+	anchorY    float64
+	// pin is the window and offset at the top of a long paragraph that
+	// scroll anchoring keeps while windows nearby settle.
+	pin         scrollPin
 	reveal      bool
 	first, last int
 	// The selection, in runes: anchor and caret, and the caret's visual
@@ -218,9 +230,21 @@ type view struct {
 	read, readCaret bool
 	readBoxes       []ParagraphBox
 	readCaretRect   ui.Rect
+	// natural keeps the rows' cells' widths on one line, by paragraph, and
+	// tables the tables' columns: a change of the text drops those of the
+	// tables it touched (replaced).
+	natural map[uint64]naturalCells
+	tables  []tableSpan
 }
 
 type editMode uint8
+
+// scrollPin is a place in a long paragraph the view keeps at its top.
+type scrollPin struct {
+	start  int
+	offset float32
+	ok     bool
+}
 
 const (
 	newStep editMode = iota
@@ -232,8 +256,15 @@ const (
 // runs, style and composition it was made of, the UTF-16 offset of each of
 // its runes, and its height with the room around it, 0 until laid out.
 type paraView struct {
-	layout *ui.TextLayout
+	layout paraText
 	units  []int
+	// chunks hold the whole visual lines of a long paragraph. Ordinary
+	// paragraphs leave them nil and keep their one whole layout.
+	chunks []chunk
+	// perRune estimates the height of runes between measured windows.
+	perRune float32
+	// plain caches the scan of a long paragraph's runes.
+	plain plainState
 	// marker is the list marker painted beside the paragraph, laid out.
 	marker       string
 	markerLayout *ui.TextLayout
@@ -249,6 +280,8 @@ type paraView struct {
 	// indent is how far its first line goes in (Theme.FirstLineIndent),
 	// as its layout indents it (ui.TextShape.Indent).
 	indent float32
+	// widths are a row's columns as it was laid out in them.
+	widths []float32
 }
 
 // look is how the text of an editor looks: its font and the theme's
@@ -428,11 +461,15 @@ func (v *view) lockedSync() (change, bool) {
 			}
 			v.shown = d.text
 			v.paras = make([]paraView, d.text.ParagraphCount())
+			v.tables = v.tables[:0]
 			v.laid = 0
 			v.resetHeights()
 			moved = false
 		}
 		v.shown, v.version = d.text, d.version
+		if moved {
+			v.editChunks(c)
+		}
 		n := v.shown.Len()
 		if moved {
 			// Through each change in turn, as the document moved its own
@@ -466,19 +503,33 @@ func (v *view) replaced(c change, steps []change, now Text) {
 	pa, pz := was.paraAt(c.start), was.paraAt(c.oldEnd)
 	npz := now.paraAt(c.newEnd)
 	stay := v.scroll - v.hs.top(pa)
-	for _, p := range v.paras[pa : pz+1] {
-		if p.layout != nil {
-			v.laid--
+	singleChunked := pa == pz && npz == pz && len(v.paras[pa].chunks) > 0
+	if singleChunked {
+		next := seqAt(now.seq(), pa)
+		if next.style != v.paras[pa].style || v.firstLine(pa, next.style) != v.paras[pa].indent ||
+			next.n <= 2*chunkRunes || hasDirectionalRunes(now, c.start, c.newEnd) {
+			singleChunked = false
+		}
+	}
+	if !singleChunked {
+		for _, p := range v.paras[pa : pz+1] {
+			if p.layout != nil || len(p.chunks) > 0 {
+				v.laid--
+			}
 		}
 	}
 	if npz == pz {
 		// As many paragraphs: they give up their heights in place, as a
 		// keystroke's does, rather than summing all the others again.
-		for p := pa; p <= pz; p++ {
-			if h := v.paras[p].h; h > 0 {
-				v.hs.add(p, -float64(h), 1)
+		if singleChunked {
+			v.paras[pa].layout, v.paras[pa].units = nil, nil
+		} else {
+			for p := pa; p <= pz; p++ {
+				if h := v.paras[p].h; h > 0 {
+					v.hs.add(p, -float64(h), 1)
+				}
+				v.paras[p] = paraView{}
 			}
-			v.paras[p] = paraView{}
 		}
 	} else {
 		added := make([]paraView, npz-pa+1)
@@ -486,6 +537,7 @@ func (v *view) replaced(c change, steps []change, now Text) {
 		v.resetHeights()
 	}
 	v.shown = now
+	v.tablesChanged(pa, pz, npz)
 	switch {
 	case v.anchor > pz:
 		v.anchor += npz - pz
@@ -643,7 +695,7 @@ func (v *view) insets(st ParagraphStyle) (left, right float32) {
 // which Theme.FirstLineIndent and ParagraphSpacing set apart: not a
 // heading, an item of a list or code.
 func body(st ParagraphStyle) bool {
-	return st.Heading == 0 && st.List == NoList && !st.CodeBlock
+	return st.Heading == 0 && st.List == NoList && !st.CodeBlock && st.Row == NoRow
 }
 
 // firstLine returns how far the first line of paragraph p goes in: a body
@@ -680,6 +732,14 @@ func (v *view) space(p int, st ParagraphStyle) (above, below float32) {
 			above = look.size * h.Size * h.Top
 		}
 		below = look.size * h.Bottom
+	case st.Row != NoRow:
+		// Rows touch: room only around the table.
+		if p > 0 && !sameTable(v.para(p-1).style, st) {
+			above = look.size * look.TableSpacing
+		}
+		if p+1 < len(v.paras) && !sameTable(st, v.para(p+1).style) {
+			below = look.size * look.TableSpacing
+		}
 	case st.CodeBlock:
 		if p == 0 || !v.para(p-1).style.CodeBlock {
 			above = look.size * look.CodeBlockPadding[1]
@@ -728,6 +788,9 @@ func (look *look) span(text string, a Attributes, st ParagraphStyle) ui.Span {
 	if (a.Code || st.CodeBlock) && s.Color.A == 0 && look.Code != look.Text {
 		s.Color = look.Code
 	}
+	if st.Row == HeaderRow && s.Weight == 0 {
+		s.Weight = look.TableHeaderWeight
+	}
 	if st.Heading > 0 && s.Color.A == 0 {
 		if c := look.heading(st.Heading).Color; c != look.Text {
 			s.Color = c
@@ -750,23 +813,70 @@ func (look *look) span(text string, a Attributes, st ParagraphStyle) ui.Span {
 // lineOf returns the text of paragraph p, without its newline.
 func (v *view) lineOf(p int) string { return rope.TextOf(v.shown.text).Line(p) }
 
-// paraLayout returns paragraph p laid out, with the composition at the
-// caret: it keeps the layout until the paragraph's runs or style change.
+// paraLayout returns paragraph p laid out. Ordinary paragraphs and ones
+// whose whole-paragraph reordering must stay exact keep their one layout;
+// long paragraphs keep windows of whole visual lines instead.
 func (v *view) paraLayout(p int) *paraView {
 	pv := &v.paras[p]
-	para := v.para(p)
-	compose, at := "", 0
-	if v.compose != "" {
-		if cp := v.shown.paraAt(v.caret); cp == p {
-			compose, at = v.compose, v.caret-v.shown.paraStart(p)
+	if !v.chunked(p) {
+		if len(pv.chunks) > 0 {
+			v.forgetChunks(pv)
 		}
+		return v.whole(p)
+	}
+	para := v.para(p)
+	if pv.layout != nil {
+		pv.layout, pv.units = nil, nil
+		v.laid--
 	}
 	var first *attrRun
 	if len(para.runs) > 0 {
 		first = unsafe.SliceData(para.runs)
 	}
 	indent := v.firstLine(p, para.style)
-	if pv.layout != nil && pv.id == para.id && pv.runs == first && pv.nruns == len(para.runs) && pv.style == para.style && pv.compose == compose && pv.at == at && pv.indent == indent {
+	if len(pv.chunks) > 0 {
+		if pv.id != para.id || pv.runs != first || pv.nruns != len(para.runs) || pv.style != para.style || pv.indent != indent {
+			v.forgetChunks(pv)
+		} else {
+			v.syncCompose(p)
+			if len(pv.chunks) > 0 {
+				if above, below := v.space(p, para.style); above+below != pv.space {
+					v.setHeight(p, pv.h-pv.space+above+below, above+below)
+				}
+				return pv
+			}
+		}
+	}
+	compose, cl := v.composeAt(p)
+	if cl < 0 {
+		compose, cl = "", 0
+	}
+	pv.compose, pv.at, pv.indent = compose, cl, indent
+	v.find(p, 0, 0)
+	return &v.paras[p]
+}
+
+// whole lays out a paragraph as one text layout, keeping it until its
+// runs, style, composition or first-line indent change.
+func (v *view) whole(p int) *paraView {
+	pv := &v.paras[p]
+	para := v.para(p)
+	compose, at := v.composeAt(p)
+	if at < 0 {
+		compose, at = "", 0
+	}
+	var first *attrRun
+	if len(para.runs) > 0 {
+		first = unsafe.SliceData(para.runs)
+	}
+	indent := v.firstLine(p, para.style)
+	var widths []float32
+	if para.style.Row != NoRow {
+		// Its table's columns, which its other rows' cells widen too.
+		left, right := v.insets(para.style)
+		widths = v.tableWidths(p, max(v.width-left-right, 1))
+	}
+	if pv.layout != nil && pv.id == para.id && pv.runs == first && pv.nruns == len(para.runs) && pv.style == para.style && pv.compose == compose && pv.at == at && pv.indent == indent && slices.Equal(pv.widths, widths) {
 		// The space around it follows its neighbours, which may have
 		// changed without it: a code block's last line, the first heading,
 		// a body paragraph after one that became a heading.
@@ -783,6 +893,7 @@ func (v *view) paraLayout(p int) *paraView {
 	// right edge, where a paragraph laid out right to left starts, the
 	// clip would cut it away.
 	v.look.width = max(v.width-left-right-1, 1)
+	padX, _ := v.look.cellPadding()
 	line := v.lineOf(p)
 	var spans []ui.Span
 	var typing Attributes
@@ -799,6 +910,11 @@ func (v *view) paraLayout(p int) *paraView {
 			end += size
 		}
 		if end > off {
+			if widths != nil {
+				// What a cell holds fits its column, as the rest fits the page.
+				k := min(strings.Count(line[:off], string(CellSeparator)), len(widths)-1)
+				v.look.width = max(widths[k]-2*padX, 1)
+			}
 			spans = append(spans, v.look.span(line[off:end], a, para.style))
 		}
 		off = end
@@ -826,8 +942,13 @@ func (v *view) paraLayout(p int) *paraView {
 	}
 	// The indent is on the side the paragraph starts at, the right of one
 	// reading right to left.
-	shape := ui.TextShape{Width: v.look.width, Align: para.style.Align, Indent: indent}
-	l := ui.ShapeRichTextWith(spans, v.paraFont(para.style), shape)
+	var l paraText
+	if para.style.Row != NoRow {
+		l = v.layRow(spans, para.style, v.paraFont(para.style), widths)
+	} else {
+		shape := ui.TextShape{Width: v.look.width, Align: para.style.Align, Indent: indent}
+		l = plainText{ui.ShapeRichTextWith(spans, v.paraFont(para.style), shape)}
+	}
 	units := pv.units[:0]
 	units = append(units, 0)
 	for _, s := range spans {
@@ -847,7 +968,8 @@ func (v *view) paraLayout(p int) *paraView {
 		v.hs.add(p, float64(h), -1)
 	}
 	*pv = paraView{layout: l, units: units, id: para.id, runs: first, nruns: len(para.runs), style: para.style,
-		compose: composed, at: at, h: h, space: above + below, indent: indent}
+		compose: composed, at: at, h: h, space: above + below, indent: indent, widths: widths,
+		marker: pv.marker, markerLayout: pv.markerLayout}
 	return pv
 }
 
@@ -858,7 +980,7 @@ func (v *view) paraLayout(p int) *paraView {
 // into it.
 func (v *view) sized(p int) *paraView {
 	pv := &v.paras[p]
-	if pv.layout == nil && pv.h > 0 && v.clipped {
+	if pv.layout == nil && len(pv.chunks) == 0 && pv.h > 0 && v.clipped {
 		lo, hi := v.scroll+float64(v.clip[0]), v.scroll+float64(v.clip[1])
 		if v.hs.top(p+1) < lo || v.hs.top(p) > hi {
 			return pv
@@ -915,14 +1037,7 @@ func (pv *paraView) runeOfUnit(u int) int {
 
 // caretAt returns the caret before rune i, extra runes into a composition
 // there, in the content: its x, top and height.
-func (v *view) caretAt(i, extra int, affinity ui.TextAffinity) (x float32, y float64, h float32) {
-	p := v.shown.paraAt(i)
-	pv := v.paraLayout(p)
-	l := min(v.local(p, i)+extra, len(pv.units)-1)
-	r := pv.layout.CaretAt(ui.TextCaretPosition{Index: pv.units[l], Affinity: affinity})
-	ox, oy := v.origin(p)
-	return ox + r.X, oy + float64(r.Y), r.H
-}
+// caretAt is in chunk.go, which uses the caret's own window.
 
 // positionAt returns the caret position closest to (x, y) in the content.
 func (v *view) positionAt(x float32, y float64) (int, ui.TextAffinity) {
@@ -936,41 +1051,10 @@ func (v *view) positionAt(x float32, y float64) (int, ui.TextAffinity) {
 // layoutPositionAt returns the paragraph closest to (x, y) in the content
 // and the rune of its layout there, which holds the composition; p is -1
 // past the paragraphs.
-func (v *view) layoutPositionAt(x float32, y float64) (p, l int, aff ui.TextAffinity) {
-	n := len(v.paras)
-	y = max(y, 0)
-	p = v.hs.at(y)
-	for range n {
-		pv := v.paraLayout(p)
-		top := v.hs.top(p)
-		switch {
-		case y < top && p > 0:
-			p--
-		case y >= top+float64(pv.h) && p < n-1:
-			p++
-		default:
-			ox, oy := v.origin(p)
-			pos := pv.layout.PositionAt(ui.Point{X: x - ox, Y: float32(y - oy)})
-			return p, pv.runeOfUnit(pos.Index), pos.Affinity
-		}
-	}
-	return -1, 0, ui.TextUpstream
-}
+// layoutPositionAt is in chunk.go, which finds the window at the point.
 
 // lineEdges returns the edges of the visual line holding rune i.
-func (v *view) lineEdges(i int) (int, int) {
-	p := v.shown.paraAt(i)
-	pv := v.paraLayout(p)
-	r := pv.layout.CaretAt(ui.TextCaretPosition{Index: pv.units[min(v.local(p, i), len(pv.units)-1)], Affinity: v.affinity})
-	mid := r.Y + r.H/2
-	a := pv.layout.PositionAt(ui.Point{X: -1e6, Y: mid})
-	z := pv.layout.PositionAt(ui.Point{X: 1e6, Y: mid})
-	s, e := v.global(p, pv.runeOfUnit(a.Index)), v.global(p, pv.runeOfUnit(z.Index))
-	if s > e {
-		s, e = e, s
-	}
-	return s, e
-}
+// lineEdges is in chunk.go, so it uses the caret's own window.
 
 // setScroll scrolls the content to y, keeping the place by the paragraph
 // there.
@@ -979,6 +1063,7 @@ func (v *view) setScroll(y float64) {
 	v.anchor = v.hs.at(y)
 	v.anchorOff = y - v.hs.top(v.anchor)
 	v.anchorText = false
+	v.pin.ok = false
 }
 
 // scrollTo scrolls the content to y, kept between its ends, and reports
@@ -1029,11 +1114,12 @@ func (v *view) layout(w, h float32) {
 		v.laidLook = key
 		for i := range v.paras {
 			if keep {
-				v.paras[i] = paraView{h: v.paras[i].h * scale, space: v.paras[i].space * scale}
+				v.paras[i] = paraView{h: v.paras[i].h * scale, space: v.paras[i].space * scale, plain: v.paras[i].plain}
 			} else {
-				v.paras[i] = paraView{}
+				v.paras[i] = paraView{plain: v.paras[i].plain}
 			}
 		}
+		v.tables = v.tables[:0]
 		v.laid = 0
 		v.width = w
 		v.resetHeights()
@@ -1066,6 +1152,7 @@ func (v *view) layout(w, h float32) {
 	if v.laid > maxLaid+v.last-v.first {
 		v.forget()
 	}
+	v.trim()
 }
 
 // place lays out the paragraphs in view, from the anchor down, and keeps
@@ -1088,11 +1175,18 @@ func (v *view) place(h float32) {
 		v.sized(v.first)
 	}
 	v.setScroll(max(0, top()))
-	y := v.hs.top(v.first)
-	p := v.first
-	for ; p < n; p++ {
-		y += float64(v.sized(p).h)
-		if y >= v.scroll+float64(h) {
+	var p int
+	for range 4 {
+		v.pinAtTop()
+		y := v.hs.top(v.first)
+		for p = v.first; p < n; p++ {
+			v.cover(h)
+			y += float64(v.sized(p).h)
+			if y >= v.scroll+float64(h) {
+				break
+			}
+		}
+		if !v.repin() {
 			break
 		}
 	}
@@ -1323,7 +1417,11 @@ func (v *view) forget() {
 		if (i < lo || i > hi) && v.paras[i].layout != nil {
 			v.paras[i].layout, v.paras[i].units = nil, nil
 			v.paras[i].runs = nil
+			v.paras[i].plain = plainUnknown
 			v.laid--
+		}
+		if (i < lo || i > hi) && len(v.paras[i].chunks) > 0 {
+			v.forgetChunks(&v.paras[i])
 		}
 	}
 }

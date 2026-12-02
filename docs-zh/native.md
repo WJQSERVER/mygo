@@ -126,6 +126,8 @@ mygo.NewNotification(mygo.NotificationOptions{
 
 为应用的 Apple App ID 启用 **Communication Notifications**，并把 `INSendMessageIntent` 添加到 `macos.infoPlist.NSUserActivityTypes`。使用 `com.apple.developer.usernotifications.communication` 签名，并嵌入匹配的描述文件，即使通过 Developer ID 分发也要如此：设置 `macos.provisioningProfile`，`mygo build` 会在签名前把它复制到 `Contents/embedded.provisionprofile`（见[描述文件](distribution.md#描述文件)）。描述文件必须授权应用的标识符、证书和各项权限。不要给 ad-hoc 构建添加这项受限权限：macOS 可能拒绝启动它。
 
+`mygo.NotificationSendersSupported()` 以只读方式报告当前运行的应用包是否具备发送者头像所需的授权与 `NSUserActivityTypes`（含 `INSendMessageIntent`）配置，不会触发权限弹窗；在其他平台返回 `false`。
+
 MyGo 会先检查签名中的授权，再向 SiriKit 提交收到的消息信息，并更新通知内容。如果缺少所需授权、发送者信息不完整、头像无效，或提交信息、转换内容失败，则回退为普通通知。Windows、Linux 和其他不支持的平台仍按原有方式显示通知。无论采用哪种方式，ID、声音、分组、点击处理器、`Close` 和 `ClearNotifications` 都遵循同一套通知生命周期。
 
 ## 剪贴板
@@ -456,6 +458,15 @@ w, err := mygo.WatchFiles(ctx, dir, mygo.FileWatchOptions{
 ```
 
 只要文件内容重要，就绝不要用它：跟踪文稿、同步，或任何需要根据它无法得知的路径去操作的场景。使用它时，只会针对目录调用 `Ignore`（即使变化来自它本会忽略的文件，也仍然会提示该文件所在的目录），`MaxEntries` 统计的是纳入监视的目录数。在 macOS 和 Windows 上，递归的仅提示监视只纳入自己的目录，由系统整体监视该目录；在 Linux 上它纳入每个目录，读取其中条目的类型而不 stat 它们。符号链接仍然不会被跟随，目录之外的内容不会被监视；被监视的目录若消失，仍会以一个针对 `.` 的 `FileRemove` 结束监视。
+
+系统无法告诉监视哪些内容变了时，监视可以自己查看。`PollInterval` 让监视在系统没有文件监视功能的地方（浏览器、其他架构上的 Linux）轮询，而不是以 `errors.ErrUnsupported` 失败；`Poll` 让它在任何情况下都轮询，用于网络共享上的目录，系统不会报告其他机器在那里做的修改。轮询每隔 `PollInterval`（使用 `Poll` 时默认一秒）列出并 stat 监视覆盖的内容，报告的事件与系统通知的监视相同。`HintsOnly` 监视不轮询：没有可比较的内容，它只能提示一切都变了。
+
+```go
+w, err := mygo.WatchFiles(ctx, dir, mygo.FileWatchOptions{
+	Recursive:    true,
+	PollInterval: 2 * time.Second, // where the system cannot watch
+})
+```
 
 ## 全局快捷键
 

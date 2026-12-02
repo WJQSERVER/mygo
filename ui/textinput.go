@@ -4,6 +4,7 @@ import (
 	"slices"
 
 	"github.com/egoist/mygo/internal/platform"
+	"github.com/egoist/mygo/internal/text"
 
 	transfer "github.com/egoist/mygo/transfer"
 )
@@ -70,8 +71,10 @@ func textInputBase(c *context, value *string, multiline bool) *node {
 // in place of the field's own: SearchField shows Search without one.
 func (e *node) Placeholder(s string) *node {
 	in := e
-	if in.st.editor == nil && in.focusTo != nil {
-		in = in.focusTo
+	if in.st.editor == nil {
+		if f := e.resolve(e.focusTo); f != nil {
+			in = f
+		}
 	}
 	if in.st.editor != nil {
 		in.st.editor.placeholder = s
@@ -318,6 +321,9 @@ func (e *node) SetTextSelection(start, end int) *node {
 	}
 	n := ed.buf.n
 	start, end = min(max(start, 0), n), min(max(end, 0), n)
+	if ed.anchor != start || ed.caret != end {
+		e.restartBlink()
+	}
 	ed.editorSelection = editorSelection{anchor: start, caret: end}
 	ed.hasDesired = false
 	if ed.area != nil {
@@ -325,6 +331,14 @@ func (e *node) SetTextSelection(start, end int) *node {
 	}
 	e.c.rt.requestFrame()
 	return e
+}
+
+// restartBlink shows the caret of a text input with the keyboard for a
+// whole blink, as a move by the keys does.
+func (e *node) restartBlink() {
+	if e.c.rt.focused == e.id {
+		e.c.rt.blinkStart = e.c.rt.now()
+	}
 }
 
 // ReplaceText replaces the runes of a text input from start to end with s,
@@ -376,6 +390,7 @@ func (e *node) ReplaceText(start, end int, s string) *node {
 	if ed.area != nil {
 		ed.area.reveal = true
 	}
+	e.restartBlink()
 	e.st.markChanged()
 	e.c.rt.requestFrame()
 	return e
@@ -519,8 +534,10 @@ func (e *node) Autofill(k AutofillKind) *node {
 //	ui.TextInput(c, &app.query).Placeholder("Search").Label("Search mail").Search()
 func (e *node) Search() *node {
 	in := e
-	if in.flags&flagEditable == 0 && in.focusTo != nil {
-		in = in.focusTo // the input of the field around it
+	if in.flags&flagEditable == 0 {
+		if f := e.resolve(e.focusTo); f != nil {
+			in = f // the input of the field around it
+		}
 	}
 	if in.flags&flagEditable != 0 {
 		in.search = true
@@ -569,6 +586,32 @@ func (e *node) SelectedTexts() []SelectedText {
 	return e.c.rt.selectedTexts(e.id)
 }
 
+// Selecting reports whether the pointer is selecting text of a Selectable
+// container, or of a Selectable paragraph alone: pressed on its text and
+// held down, until it lets go. Unlike Pressed, it leaves the element as
+// it is, and its text selectable: once it turns false, the selection is
+// the one the user made, as an app that offers what to do with the
+// selection shows it as the button goes up.
+//
+//	sel := text.SelectedTexts()
+//	if len(sel) > 0 && !text.Selecting() {
+//		// a button beside the selection
+//	}
+func (e *node) Selecting() bool {
+	if !e.hasState() {
+		return false
+	}
+	rt := e.c.rt
+	if rt.pressed == nil {
+		return false
+	}
+	if t := &rt.selection; t.dragging && t.scope == e.id {
+		return true
+	}
+	ed := e.st.editor
+	return e.st.textScope == 0 && e.st.flags&flagSelectable != 0 && ed != nil && ed.dragging && rt.pressed == e.st
+}
+
 // CopyData sets what Copy, its shortcut and the context menu's put on
 // the clipboard for the selection of a Selectable container: fn gets its
 // parts, as SelectedTexts returns them, and returns the data, as a
@@ -591,22 +634,46 @@ func (e *node) Unselectable() *node {
 	return e
 }
 
-// TextRange styles runes Start up to End of a text input's text: their
-// color, when its alpha is not zero, and their weight, when Weight is set,
-// as a message field shows the mentions in what is typed.
+// TextRange styles runes Start up to End of a text input's text, as a
+// message field shows the mentions in what is typed.
 type TextRange struct {
 	Start, End int
 	Color      Color
 	Weight     int
+	// Background fills the range and Radius rounds its corners.
+	Background Color
+	Radius     float32
+	// BorderWidth strokes the inside edge in DIPs with BorderColor.
+	BorderWidth float32
+	BorderColor Color
+	// PaddingX adds room in DIPs before the range's first rune and after
+	// its last, inside its box, as CSS's inline boxes with
+	// box-decoration-break: slice: where a line breaks inside the range,
+	// its box goes on to the next line with no padding or border there.
+	PaddingX float32
+
+	// box is the given range, counted from 1, whose box a run of
+	// sortRanges draws: runs of one range's box draw one box. joined is
+	// set where it carries the box of the run before it on.
+	box    int
+	joined bool
+}
+
+func (r TextRange) hasBox() bool {
+	return r.Background.A > 0 || r.PaddingX > 0 || r.BorderWidth > 0 && r.BorderColor.A > 0
 }
 
 // TextRanges styles runs of a text input's text, in the frames that call
 // it. Ranges may overlap and nest, as the attributes of an attributed
 // string do: where they do, each of Color and Weight is that of the last
-// range given that sets it, across the calls of the frame. They follow the
-// text as it is: an app that finds them in the text finds them again as it
-// changes. A password shows none; an input method's composition shows
-// unstyled between them.
+// range given that sets it. The box (background, border, radius and
+// padding) comes from the last range with a fill, border or padding, and
+// each range draws its box as one, whatever colors and weights other
+// ranges give its runes, as a CSS inline box with box-decoration-break:
+// slice; ranges side by side draw a box each. They follow the text as it
+// is: an app that finds them in the text finds them again as it changes.
+// A password shows none. An input method's composition shows unstyled
+// between them, or inside a box when it is inside the box's range.
 func (e *node) TextRanges(ranges ...TextRange) *node {
 	ed := e.st.editor
 	if ed == nil || e.flags&flagEditable == 0 {
@@ -614,6 +681,10 @@ func (e *node) TextRanges(ranges ...TextRange) *node {
 	}
 	for _, r := range ranges {
 		if r.End > r.Start {
+			if r.PaddingX > 0 {
+				ed.padCarets = (*text.Layout).EnablePaddedCarets
+			}
+			ed.rangeStyle = (*editor).styleInReach
 			ed.ranges = append(ed.ranges, r)
 			ed.apart = false
 		}
@@ -626,11 +697,11 @@ type rangeMerge struct {
 	given          []TextRange
 	points, starts []int
 	all, colors    rangeHeap
-	weights        rangeHeap
+	weights, boxes rangeHeap
 }
 
 // sortRanges splits the ranges into runs apart, sorted by start, where
-// each of Color and Weight is that of the last range given setting it, as
+// each of Color, Weight and the box takes the last range setting it, as
 // TextRanges says, once the frame has given them all: a frame calling
 // TextRanges for each range merges them once. It takes O(n log n) for n
 // ranges: a sweep over their ends, with the ranges covering it on heaps
@@ -647,6 +718,7 @@ func (ed *editor) sortRanges() {
 	points = slices.Compact(points)
 	slices.SortFunc(starts, func(a, b int) int { return given[a].Start - given[b].Start })
 	m.all, m.colors, m.weights = m.all[:0], m.colors[:0], m.weights[:0]
+	m.boxes = m.boxes[:0]
 	out, next := ed.ranges[:0], 0
 	for k := 0; k+1 < len(points); k++ {
 		from, to := points[k], points[k+1]
@@ -659,6 +731,9 @@ func (ed *editor) sortRanges() {
 			if given[i].Weight != 0 {
 				m.weights.push(i)
 			}
+			if given[i].hasBox() {
+				m.boxes.push(i)
+			}
 		}
 		if _, ok := m.all.top(given, from); !ok {
 			continue // between ranges
@@ -670,9 +745,18 @@ func (ed *editor) sortRanges() {
 		if i, ok := m.weights.top(given, from); ok {
 			r.Weight = given[i].Weight
 		}
-		if n := len(out); n > 0 && out[n-1].End == from && out[n-1].Color == r.Color && out[n-1].Weight == r.Weight {
-			out[n-1].End = to // a run as one, as an attributed string's
-			continue
+		if i, ok := m.boxes.top(given, from); ok {
+			b := given[i]
+			r.Background, r.Radius, r.PaddingX = b.Background, b.Radius, b.PaddingX
+			r.BorderWidth, r.BorderColor = b.BorderWidth, b.BorderColor
+			r.box = i + 1
+		}
+		if n := len(out); n > 0 && out[n-1].End == from && out[n-1].box == r.box {
+			if prev := &out[n-1]; prev.Color == r.Color && prev.Weight == r.Weight {
+				prev.End = to // a run as one, as an attributed string's
+				continue
+			}
+			r.joined = r.box != 0 // another run of the same box
 		}
 		out = append(out, r)
 	}

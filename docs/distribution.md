@@ -496,6 +496,24 @@ adds a second copy of them to the Share menu. Once the built app has run,
 `pluginkit -m -i com.example.app.share` shows whether macOS found the
 extension.
 
+### The Mac App Store
+
+App Review may reject an app that uses private API. MyGo reaches a few of
+AppKit's private methods only for options an app sets, so an app for the
+Mac App Store leaves these alone:
+
+- `WindowOptions.CornerRadius` on a titled window, whose corners AppKit
+  draws: MyGo overrides the private `_getCachedWindowCornerRadii`,
+  `_getCachedDefaultWindowCornerRadius` and `_adjustedCornerRadii:` of
+  AppKit's window frame, in classes it defines only when it creates the
+  first titled window with a radius. A frameless window's `CornerRadius`
+  uses public API alone, and an app that gives no titled window a radius
+  defines none of these classes, though the methods' names are in its
+  executable all the same.
+- `Window.SetActiveAppearance(true)`, which keeps a window drawn as active
+  through a private AppKit call (see
+  [size, position and state](windows.md#size-position-and-state)).
+
 ## Windows
 
 The executable carries the icon, the version information and a manifest
@@ -578,8 +596,12 @@ that has both.
 an NSIS script, relative to the project's directory, that the installer
 includes after MUI2.nsh and its languages, as electron-builder's `include`
 does. Of the macros it defines, `customInstall` runs at the end of the
-install, once the app's files are in `$INSTDIR`; `customUnInstall` runs in
-the uninstall, before the uninstaller removes `$INSTDIR`; and `customInit`
+install, once the app's files are in `$INSTDIR`; `customUnInstallBefore`
+runs first in the uninstall, once the app is closed and before the
+uninstaller deletes its shortcuts, registry keys and file associations, e.g.
+to unregister a [package identity](configuration.md#windows) while the
+install is still whole; `customUnInstall` runs in the uninstall, before the
+uninstaller removes `$INSTDIR`; and `customInit`
 runs in `.onInit`, when the installer starts, e.g. to check what the app
 needs before anything is installed. A macro the script does not define is left out, and
 `mygo build` stops when the script does not exist.

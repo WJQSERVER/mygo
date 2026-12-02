@@ -10,6 +10,29 @@ import (
 	time "time"
 )
 
+// Emphasized reports whether the List, Table or Outline using s shows its
+// chosen rows and cells in the accent, with the accent's text color: while
+// it has the focus, or a menu or popover opened from it does, and always
+// with KeepAccent or a SelectionColor (which they show in, with
+// SelectionTextColor); otherwise they show in gray, with the text's own
+// color.
+// It has the same lifetime as Focused. Builders of cells, of an Outline's
+// items and of rows given to List as a function read it, with what tells
+// them they are chosen, for text of a color of its own to show on the
+// accent, as ListRow.Emphasized tells a row of Rows:
+//
+//	color := c.Theme().TextMuted
+//	if app.grid.CellSelected(row, col) && app.grid.Emphasized(c) {
+//		color = c.Theme().AccentText
+//	}
+func (_handle *ListState) Emphasized(c *Context) bool {
+	_ctx := c.build()
+	if _ctx == nil {
+		return false
+	}
+	return _handle.coreEmphasized(_ctx)
+}
+
 // Focus gives the list the keyboard focus and reports whether it was
 // built in the current pass of c. A pending focus request can wait until
 // a hidden list returns:
@@ -932,11 +955,12 @@ func AccordionItem(c *Context, title string, open *bool, fn func()) Element {
 // the frame Escape closes it, and -1 otherwise. An alert that must be
 // answered stays open by setting *open back to true on AlertDismissed.
 // Assistive technology sees an alert named by title and described by
-// message.
+// message. AlertDialogWith marks an action that deletes data as
+// destructive.
 //
-//	switch ui.AlertDialog(c, &app.asking, "Delete “Notes”?", "You can't undo this.", "Cancel", "Delete") {
+//	switch ui.AlertDialog(c, &app.asking, "Save changes?", "Your changes are lost if you don't save them.", "Don't Save", "Save") {
 //	case 1:
-//		app.delete()
+//		app.save()
 //	}
 func AlertDialog(c *Context, open *bool, title string, message string, buttons ...string) int {
 	_ctx := c.build()
@@ -944,6 +968,25 @@ func AlertDialog(c *Context, open *bool, title string, message string, buttons .
 		return 0
 	}
 	return coreAlertDialog(_ctx, open, title, message, buttons...)
+}
+
+// AlertDialogWith shows an alert as AlertDialog does, with buttons
+// that may be destructive: the default, in the accent color, with the
+// focus, which Enter clicks, is the last button that is not, as Cancel
+// beside Delete, and an alert with only destructive buttons has none, the
+// alert holding the focus.
+//
+//	switch ui.AlertDialogWith(c, &app.asking, "Delete “Notes”?", "You can't undo this.",
+//		ui.AlertButton{Label: "Cancel"}, ui.AlertButton{Label: "Delete", Destructive: true}) {
+//	case 1:
+//		app.delete()
+//	}
+func AlertDialogWith(c *Context, open *bool, title string, message string, buttons ...AlertButton) int {
+	_ctx := c.build()
+	if _ctx == nil {
+		return 0
+	}
+	return coreAlertDialogWith(_ctx, open, title, message, buttons...)
 }
 
 // Autocomplete creates a text input editing *value, which suggests below
@@ -1475,7 +1518,9 @@ func DropData(e Element, options transfer.DropOptions) (transfer.Drop, bool) {
 // file's name in Finder: a double click on it, or Enter while it has the
 // focus, shows a text input of it, with the text before its extension
 // selected. Enter keeps what was typed, as moving the focus away does, and
-// Escape goes back; Changed reports a new value.
+// Escape goes back; Changed reports a new value. A click on the text takes
+// the focus and goes on where it would on a Text, to a card around it that
+// takes clicks (Clicked), which chooses what the text names.
 //
 // In a List's or a Table's rows, the list keeps the focus and the text
 // takes none: Enter on macOS, and F2, edit the text of the row chosen,
@@ -3099,7 +3144,9 @@ func Toolbar(c *Context, fn func()) Element {
 // or presses it, as a menu or popover of anchor opens, and with Escape,
 // until the pointer comes back or the focus does; it does not show while
 // that menu or popover shows. Over elements inside one another, the
-// innermost one's tip shows; one shows at a time.
+// innermost one's tip shows; one shows at a time. A disabled anchor shows
+// its tip under the pointer too, to tell why it is disabled, as AppKit's
+// and GTK's do, while it takes no click and no focus.
 //
 // The tip goes above anchor, centered, or below it where there is no room
 // above; fn may place it elsewhere with AttachTo, as after it:
@@ -3286,6 +3333,10 @@ func View(view func(c *Context)) *Content {
 // the element had the focus, which the shortcuts around it and the
 // window's see. Its background and border paint around the page, which
 // its opacity fades, and assistive technology finds the page inside it.
+//
+// To close a *mygo.WebView when its owning element goes, make it in a
+// Local initializer on that element. Keeping the owner built with
+// Hidden(true) hides the web view and keeps its page.
 func WebView(c *Context, v NativeWebView) Element {
 	_ctx := c.build()
 	if _ctx == nil {
@@ -5307,10 +5358,11 @@ func (_handle Element) FixedLineHeight(v float32) Element {
 // Focus gives the element the keyboard focus. Called in every frame, it
 // keeps it there; AutoFocus gives it once. A field around an input, as
 // SearchField's, gives it to its input, where typing goes. When the focus
-// moves to it, it scrolls the containers around it as little as shows it,
-// as Tab does and the web's focus() does; ScrollIntoView lines it up
-// otherwise. While a pointer button is held it scrolls nothing: what a
-// press focuses, as the line a grip moves, is under the pointer.
+// moves to it, it scrolls the containers around it as little as shows it
+// with room for its focus ring, as Tab does and the web's focus() does;
+// ScrollIntoView lines it up otherwise. While a pointer button is held it
+// scrolls nothing: what a press focuses, as the line a grip moves, is
+// under the pointer.
 //
 // Its options, as the web's focus() options, keep the scroll where the
 // user left it: the focus returned to a cell of a grid when a dialog
@@ -6341,6 +6393,17 @@ func (_handle Element) Margin(v ...float32) Element {
 	return wrapElement(_node.Margin(v...))
 }
 
+// MarginBottom sets only the bottom margin.
+func (_handle Element) MarginBottom(v float32) Element {
+	_node := _handle.node()
+	if _node == nil {
+		return Element{}
+	}
+	_ctx := _node.c
+	_ = _ctx
+	return wrapElement(_node.MarginBottom(v))
+}
+
 func (_handle Element) MarginEnd(v float32) Element {
 	_node := _handle.node()
 	if _node == nil {
@@ -6349,6 +6412,28 @@ func (_handle Element) MarginEnd(v float32) Element {
 	_ctx := _node.c
 	_ = _ctx
 	return wrapElement(_node.MarginEnd(v))
+}
+
+// MarginLeft sets only the margin on the physical left edge.
+func (_handle Element) MarginLeft(v float32) Element {
+	_node := _handle.node()
+	if _node == nil {
+		return Element{}
+	}
+	_ctx := _node.c
+	_ = _ctx
+	return wrapElement(_node.MarginLeft(v))
+}
+
+// MarginRight sets only the margin on the physical right edge.
+func (_handle Element) MarginRight(v float32) Element {
+	_node := _handle.node()
+	if _node == nil {
+		return Element{}
+	}
+	_ctx := _node.c
+	_ = _ctx
+	return wrapElement(_node.MarginRight(v))
 }
 
 // MarginStart and MarginEnd set the margin on the side lines start and
@@ -6362,6 +6447,17 @@ func (_handle Element) MarginStart(v float32) Element {
 	_ctx := _node.c
 	_ = _ctx
 	return wrapElement(_node.MarginStart(v))
+}
+
+// MarginTop sets only the top margin.
+func (_handle Element) MarginTop(v float32) Element {
+	_node := _handle.node()
+	if _node == nil {
+		return Element{}
+	}
+	_ctx := _node.c
+	_ = _ctx
+	return wrapElement(_node.MarginTop(v))
 }
 
 // MarginX sets the left and right margins.
@@ -6970,6 +7066,17 @@ func (_handle Element) Padding(v ...float32) Element {
 	return wrapElement(_node.Padding(v...))
 }
 
+// PaddingBottom sets only the bottom padding.
+func (_handle Element) PaddingBottom(v float32) Element {
+	_node := _handle.node()
+	if _node == nil {
+		return Element{}
+	}
+	_ctx := _node.c
+	_ = _ctx
+	return wrapElement(_node.PaddingBottom(v))
+}
+
 func (_handle Element) PaddingEnd(v float32) Element {
 	_node := _handle.node()
 	if _node == nil {
@@ -6978,6 +7085,28 @@ func (_handle Element) PaddingEnd(v float32) Element {
 	_ctx := _node.c
 	_ = _ctx
 	return wrapElement(_node.PaddingEnd(v))
+}
+
+// PaddingLeft sets only the padding on the physical left edge.
+func (_handle Element) PaddingLeft(v float32) Element {
+	_node := _handle.node()
+	if _node == nil {
+		return Element{}
+	}
+	_ctx := _node.c
+	_ = _ctx
+	return wrapElement(_node.PaddingLeft(v))
+}
+
+// PaddingRight sets only the padding on the physical right edge.
+func (_handle Element) PaddingRight(v float32) Element {
+	_node := _handle.node()
+	if _node == nil {
+		return Element{}
+	}
+	_ctx := _node.c
+	_ = _ctx
+	return wrapElement(_node.PaddingRight(v))
 }
 
 // PaddingStart sets the padding on the side lines start: the left, or
@@ -6991,6 +7120,17 @@ func (_handle Element) PaddingStart(v float32) Element {
 	_ctx := _node.c
 	_ = _ctx
 	return wrapElement(_node.PaddingStart(v))
+}
+
+// PaddingTop sets only the top padding.
+func (_handle Element) PaddingTop(v float32) Element {
+	_node := _handle.node()
+	if _node == nil {
+		return Element{}
+	}
+	_ctx := _node.c
+	_ = _ctx
+	return wrapElement(_node.PaddingTop(v))
 }
 
 // PaddingX sets the left and right padding.
@@ -7673,7 +7813,9 @@ func (_handle Element) Row() Element {
 // RowDoubleClicked, as on the systems' own lists. Assistive technology
 // pressing the row, without the pointer, reports it to the first element
 // asking. In a list that does not choose its rows, asking makes the row
-// take the click.
+// take the click. Outside the rows of a List or a Table it reports
+// nothing, which a Tester makes a panic and an app logs once: Clicked is
+// the element's own click there.
 //
 //	ui.List(c, &app.files, len(app.names), func(i int) {
 //		if ui.Text(c, app.names[i]).Padding(6, 12).FillWidth().RowClicked() {
@@ -7710,7 +7852,9 @@ func (_handle Element) RowCount(n int) Element {
 // RowDoubleClicked reports, while a row of a List or a Table builds, that
 // the row was double-clicked since the last frame with the pointer over the
 // element: a cell sees its row's double click this way and leaves the click
-// to the row, which chooses, where DoubleClicked would take it.
+// to the row, which chooses, where DoubleClicked would take it. Outside
+// the rows of a List or a Table it reports nothing, which a Tester makes a
+// panic and an app logs once.
 //
 //	ui.Table(c, &app.list, cols, len(app.rows), func(row, col int) {
 //		cell := ui.Box(c).FillWidth().Children(func() { ui.Text(c, app.rows[row][col]) })
@@ -7824,9 +7968,10 @@ func (_handle Element) Scale(x float32, y float32) Element {
 
 // ScrollIntoView scrolls the containers around the element as little as
 // shows it, once the frame is laid out: an element added in this frame
-// comes into view with it. Call it in the frame it should come into view,
-// as when it is added or chosen: in every frame, it would keep the user
-// from scrolling it away.
+// comes into view with it, and one with the keyboard focus with room for
+// its focus ring. Call it in the frame it should come into view, as when
+// it is added or chosen: in every frame, it would keep the user from
+// scrolling it away.
 //
 // Its options line the element up elsewhere in the containers, or glide
 // there, as the web's scrollIntoView options do: the current match of a
@@ -8034,6 +8179,28 @@ func (_handle Element) SelectedTexts() []SelectedText {
 	_ = _ctx
 	_node.markStateRead()
 	return _node.SelectedTexts()
+}
+
+// Selecting reports whether the pointer is selecting text of a Selectable
+// container, or of a Selectable paragraph alone: pressed on its text and
+// held down, until it lets go. Unlike Pressed, it leaves the element as
+// it is, and its text selectable: once it turns false, the selection is
+// the one the user made, as an app that offers what to do with the
+// selection shows it as the button goes up.
+//
+//	sel := text.SelectedTexts()
+//	if len(sel) > 0 && !text.Selecting() {
+//		// a button beside the selection
+//	}
+func (_handle Element) Selecting() bool {
+	_node := _handle.node()
+	if _node == nil {
+		return false
+	}
+	_ctx := _node.c
+	_ = _ctx
+	_node.markStateRead()
+	return _node.Selecting()
 }
 
 // SelectionColor sets the highlight of selected text in the element and
@@ -8520,7 +8687,11 @@ func (_handle Element) TextBackground(c Color) Element {
 // TextCaret has the element take text from the system's input methods
 // while it has the keyboard focus, with their composition at r, the caret,
 // relative to the element's box: candidate windows show there. Its
-// InputText and Compose events (HandleInput) bring the text.
+// InputText and Compose events (HandleInput) bring the text. A key that
+// types text comes first, as InputKeyDown, and its text after it even when
+// fn took the key: the input method has it, which an Option chord types a
+// character with on macOS (Option+F, ƒ), so an element acting on such a
+// key itself drops the InputText that follows it.
 func (_handle Element) TextCaret(r Rect) Element {
 	_node := _handle.node()
 	if _node == nil {
@@ -8545,10 +8716,14 @@ func (_handle Element) TextColor(c Color) Element {
 // TextRanges styles runs of a text input's text, in the frames that call
 // it. Ranges may overlap and nest, as the attributes of an attributed
 // string do: where they do, each of Color and Weight is that of the last
-// range given that sets it, across the calls of the frame. They follow the
-// text as it is: an app that finds them in the text finds them again as it
-// changes. A password shows none; an input method's composition shows
-// unstyled between them.
+// range given that sets it. The box (background, border, radius and
+// padding) comes from the last range with a fill, border or padding, and
+// each range draws its box as one, whatever colors and weights other
+// ranges give its runes, as a CSS inline box with box-decoration-break:
+// slice; ranges side by side draw a box each. They follow the text as it
+// is: an app that finds them in the text finds them again as it changes.
+// A password shows none. An input method's composition shows unstyled
+// between them, or inside a box when it is inside the box's range.
 func (_handle Element) TextRanges(ranges ...TextRange) Element {
 	_node := _handle.node()
 	if _node == nil {

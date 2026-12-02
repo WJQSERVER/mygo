@@ -144,6 +144,8 @@ mygo.App.OnOpenFile(func(path string) {
 
 它也会收到拖放到应用 Dock 图标上的文件（macOS），以及命令行传入的文件。与深度链接一样，单一实例锁让第一个实例在 Windows 和 Linux 上收到后续实例的文件。
 
+通过命令行启动时（包括 `go run`），可在 `Run` 之前调用 `mygo.App.SetOpenFileExtensions("md", ".markdown")`，补充 `fileAssociations` 中的文件类型。匹配只看文件名最后一个扩展名，忽略大小写。再次调用会替换运行时列表，不带参数调用会清空该列表。已运行的实例使用当前列表处理转发来的启动参数。要让文件管理器提供此应用作为打开方式，请在 `mygo.config.ts` 中声明系统文件关联。
+
 每个窗口各显示一个文件的应用，可以通过[文稿](documents.md)功能实现上述行为，以及文稿类应用的其他功能。
 
 ## 最近使用的文稿
@@ -214,7 +216,7 @@ db := filepath.Join(dir, "notes.db")
 
 ## Dock 与任务栏
 
-- `App.SetBadgeCount(n)` 在应用图标上显示计数：Dock（macOS）或启动器条目（支持它的 Linux Dock）；零会清除它。
+- `App.SetBadgeCount(n)` 在应用图标上显示计数：Dock（macOS）、应用窗口的任务栏按钮（Windows，超过 99 显示为 99+），或启动器条目（支持它的 Linux Dock）；零会清除它。
 - `App.Dock` 控制 macOS 上的 Dock 图标：`SetBadge` 显示任意文本，`Bounce` 请求注意，`SetIcon` 替换图标，`SetMenu` 向它的菜单添加项（见 [Dock 菜单](menus.md#dock-菜单)），`Hide` 和 `Show` 移除并恢复它。
 - `App.SetActivationPolicy(mygo.ActivationPolicyAccessory)` 移除驻留菜单栏的应用的 Dock 图标，见[托盘图标](menus.md#托盘图标)；它的窗口仍可显示。`App.ActivationPolicy` 返回该策略。
 - `App.Focus` 把应用带到前面，`App.IsActive` 报告它是否在前面：活动应用，或在 Windows 和 Linux 上拥有焦点窗口的应用。在 macOS 上，`App.Hide` 和 `App.Show` 隐藏并显示它的所有窗口，`App.ShowAboutPanel` 显示标准的关于面板。
