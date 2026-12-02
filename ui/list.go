@@ -138,6 +138,12 @@ type ListState struct {
 	// number of rows for the end. Move them there: the list shows where
 	// they would go as they are dragged, and scrolls near its edges.
 	Reorder func(rows []int, to int)
+	// Lift, with Reorder, leaves showing a drag to the app, by Drag: the
+	// list draws neither the copy following the pointer nor the line where
+	// the rows would go. The drag keeps to the list: it scrolls at the
+	// list's edges and past them, and drops wherever the pointer lets go,
+	// Reorder hearing of rows dropped where they were too.
+	Lift bool
 	// DragRows, when set, lets the user drag rows out of the list, as
 	// Element.Drag drags a value: the rows chosen, when the row dragged is
 	// one, else that row, which the list passes in order, drag the value
@@ -322,6 +328,9 @@ type ListState struct {
 	// ScrollIntoView, ScrollToEnd): a mouse wheel's notches on their way
 	// stop there (glideWheels).
 	scrolled bool
+	// lifted is the drag of rows the app shows (Lift), while lifting.
+	lifted  RowDrag
+	lifting bool
 	// userAt is the frame in which the user last scrolled the list.
 	// nearEnd tells that the rows in view are near the end and EndReached
 	// was called for them, with endRows rows; endAt is the frame it was
@@ -1078,13 +1087,37 @@ func (s *ListState) cursor() *int {
 type rowDrag struct {
 	s    *ListState
 	rows []int
+	row  int // the one grabbed
 }
+
+func (d *rowDrag) dragCount() int { return len(d.rows) }
+
+// dragKeeper returns the list the drag keeps to, 0 for none (Lift).
+func (d *rowDrag) dragKeeper() uint64 {
+	if !d.s.Lift {
+		return 0
+	}
+	return d.s.frame.owner.id
+}
+
+// RowDrag is a drag of rows of a list (ListState.Drag): the row grabbed, as
+// it was as the drag began, where the pointer is in the window, and where in
+// the row it grabbed it.
+type RowDrag struct {
+	Row          int
+	X, Y         float32
+	GrabX, GrabY float32
+}
+
+// Drag returns the drag of the list's rows, as of the list's last frame, or
+// false with none.
+func (s *ListState) Drag() (RowDrag, bool) { return s.lifted, s.lifting }
 
 // dragValue returns what a drag from row i drags: the rows to reorder,
 // or the value DragRows makes of them, with their number.
 func (f *listFrame) dragValue(i int) any {
 	rows := f.dragged(i)
-	var v any = &rowDrag{s: f.s, rows: rows}
+	var v any = &rowDrag{s: f.s, rows: rows, row: i}
 	if f.s.DragRows != nil {
 		v = f.s.DragRows(rows)
 	}
@@ -1144,10 +1177,15 @@ func (f *listFrame) reorder() {
 	to := f.dropAt(y)
 	if dropped {
 		// Rows already there stay.
-		if !(len(d.rows) == 1 && (to == d.rows[0] || to == d.rows[0]+1)) {
+		if s.Lift || !(len(d.rows) == 1 && (to == d.rows[0] || to == d.rows[0]+1)) {
 			s.Reorder(d.rows, to)
 			rt.consumed = true
 		}
+		return
+	}
+	if s.Lift {
+		s.lifting = true
+		s.lifted = RowDrag{Row: d.row, X: rt.pointerX, Y: rt.pointerY, GrabX: rt.drag.offX, GrabY: rt.drag.offY}
 		return
 	}
 	t := f.c.theme
