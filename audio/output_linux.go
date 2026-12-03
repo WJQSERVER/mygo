@@ -73,13 +73,27 @@ func appName() string {
 }
 
 func openDevice(ahead time.Duration) (device, int, error) {
-	d, perr := openPulse(ahead)
+	want := chosenOutput()
+	d, perr := openPulse(ahead, want)
 	if perr == nil {
 		return d, linuxFrames, nil
 	}
-	d, aerr := openALSA(ahead)
+	if want != "" {
+		// The sink asked for is gone: the default plays until it is back.
+		d, perr = openPulse(ahead, "")
+		if perr == nil {
+			return d, linuxFrames, nil
+		}
+	}
+	d, aerr := openALSA(ahead, want)
 	if aerr == nil {
 		return d, linuxFrames, nil
+	}
+	if want != "" {
+		d, aerr = openALSA(ahead, "")
+		if aerr == nil {
+			return d, linuxFrames, nil
+		}
 	}
 	return nil, 0, errors.Join(perr, aerr)
 }
@@ -90,7 +104,7 @@ type pulseDevice struct {
 	c    cCaller
 }
 
-func openPulse(ahead time.Duration) (device, error) {
+func openPulse(ahead time.Duration, dev string) (device, error) {
 	pulseLoad.Do(func() {
 		lib, err := purego.Dlopen("libpulse-simple.so.0", purego.RTLD_NOW|purego.RTLD_GLOBAL)
 		if err != nil {
@@ -117,7 +131,11 @@ func openPulse(ahead time.Duration) (device, error) {
 	}
 	var code int32
 	name := appName()
-	s := paSimpleNew(nil, cstr(name), paStreamPlayback, nil, cstr(name), &spec, nil, unsafe.Pointer(&attr), &code)
+	var devPtr *byte
+	if dev != "" {
+		devPtr = cstr(dev)
+	}
+	s := paSimpleNew(nil, cstr(name), paStreamPlayback, devPtr, cstr(name), &spec, nil, unsafe.Pointer(&attr), &code)
 	if s == 0 {
 		return nil, fmt.Errorf("audio: PulseAudio: %s", paStrerror(code))
 	}
@@ -141,7 +159,7 @@ type alsaDevice struct {
 	c   cCaller
 }
 
-func openALSA(ahead time.Duration) (device, error) {
+func openALSA(ahead time.Duration, dev string) (device, error) {
 	alsaLoad.Do(func() {
 		lib, err := purego.Dlopen("libasound.so.2", purego.RTLD_NOW|purego.RTLD_GLOBAL)
 		if err != nil {
@@ -159,7 +177,11 @@ func openALSA(ahead time.Duration) (device, error) {
 		return nil, alsaErr
 	}
 	var pcm uintptr
-	if e := sndPcmOpen(&pcm, cstr("default"), sndPcmStreamPlayback, 0); e < 0 {
+	name := dev
+	if name == "" {
+		name = "default"
+	}
+	if e := sndPcmOpen(&pcm, cstr(name), sndPcmStreamPlayback, 0); e < 0 {
 		return nil, fmt.Errorf("audio: ALSA: %s", sndStrerror(e))
 	}
 	if e := sndPcmSetParams(pcm, sndPcmFormatFloatLE, sndPcmAccessRWInterleaved, channels, sampleRate, 1, uint32(ahead.Microseconds())); e < 0 {
