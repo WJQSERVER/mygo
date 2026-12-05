@@ -302,6 +302,8 @@ func (p *Player) Play() {
 		v.reset(0)
 	}
 	v.playing = true
+	// Playing again, the output keeps the device as long as ever (Yield).
+	yieldAsked = false
 	if !v.active {
 		// A sound starting at its start starts at once; one resuming in
 		// the middle fades in, as one pausing fades out, without a click.

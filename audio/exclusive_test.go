@@ -187,3 +187,37 @@ func TestSetRateReopensOnlyExclusive(t *testing.T) {
 	SetRate(0)
 	moved.Store(false)
 }
+
+// Asked to yield, an output that has the device to itself gives it back
+// once what it held is heard, not idleClose later; shared, or not asked,
+// it keeps it idleClose as ever. Playing again takes the ask back.
+func TestYield(t *testing.T) {
+	held := 40 * time.Millisecond
+	for _, c := range []struct {
+		name             string
+		idle             time.Duration
+		exclusive, yield bool
+		want             bool
+	}{
+		{"exclusive, yielding, still heard", held, true, true, false},
+		{"exclusive, yielding, heard", held + yieldMargin, true, true, true},
+		{"exclusive, not asked", time.Second, true, false, false},
+		{"shared, yielding", time.Second, false, true, false},
+		{"shared, idle long", idleClose, false, false, true},
+	} {
+		if got := idleDone(c.idle, c.exclusive, c.yield, held); got != c.want {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
+		}
+	}
+
+	setup(t)
+	p := NewSound(sampleRate, 1, ramp(100)).NewPlayer()
+	Yield()
+	if !yielding() {
+		t.Fatal("Yield did not ask")
+	}
+	p.Play()
+	if yielding() {
+		t.Error("playing again kept the ask")
+	}
+}

@@ -58,3 +58,32 @@ func TestDragRegionAt(t *testing.T) {
 	}
 	tt.rt.close()
 }
+
+// A press on a handle begins moving the window; on a button in it, or on
+// a handle that also takes clicks, it does not.
+func TestWindowDrags(t *testing.T) {
+	tt := NewTester(func(c *Context) {
+		Column(c).Children(func() {
+			Row(c).Size(400, 40).DragWindow().Children(func() {
+				Box(c).Size(300, 40)
+				Button(c, "Close")
+			})
+			h := Row(c.Key("clicks")).Size(400, 40).DragWindow()
+			h.RightClicked()
+		})
+	}, 400, 300)
+	tt.Frame()
+	tt.Press(100, 20)
+	tt.Release(100, 20)
+	if got := tt.WindowDrags(); got != 1 {
+		t.Fatalf("a press on the handle began %d drags, want 1", got)
+	}
+	tt.Press(340, 20)
+	tt.Release(340, 20)
+	tt.Press(100, 60)
+	tt.Release(100, 60)
+	if got := tt.WindowDrags(); got != 1 {
+		t.Errorf("presses on a button and on a handle that clicks began %d drags in all, want 1", got)
+	}
+	tt.rt.close()
+}
