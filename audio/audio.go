@@ -316,6 +316,43 @@ func (p *Player) Play() {
 	}
 }
 
+// PlayWith plays from where the player is, starting the moment other
+// reaches frame of its source, to the frame of the output: so two players
+// line up exactly, as one song coming in under another must. While other
+// is paused it waits too; once other is past frame, at its end or closed,
+// it starts at once. It starts at full volume, without the fade in of a
+// player resuming in the middle: a fade, if any, is the caller's.
+func (p *Player) PlayWith(other *Player, frame int64) {
+	mu.Lock()
+	defer mu.Unlock()
+	v := p.v
+	if v.closed || v.playing || other == nil || other.v == v {
+		return
+	}
+	if v.ended() {
+		v.src.seek(0)
+		v.reset(0)
+	}
+	v.playing = true
+	yieldAsked = false
+	v.with, v.withAt, v.wait = other.v, frame, 0
+	v.snap, v.fadeIn = true, false
+	if !v.active {
+		v.active = true
+		voices = append(voices, v)
+		wakeOutput()
+	}
+}
+
+// SetSoftClip sets whether what is mixed above 0.95 of full scale
+// is bent smoothly towards it, rather than cut at it: for two sounds whose
+// sum, unlike either, may pass full scale. Below the knee nothing changes.
+func SetSoftClip(on bool) {
+	mu.Lock()
+	defer mu.Unlock()
+	softClip = on
+}
+
 // Pause pauses the player where it is.
 func (p *Player) Pause() {
 	mu.Lock()
