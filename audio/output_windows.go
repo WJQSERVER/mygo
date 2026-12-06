@@ -26,6 +26,7 @@ var (
 	iidIMMDeviceEnumerator    = guid{0xa95664d2, 0x9614, 0x4f35, [8]byte{0xa7, 0x46, 0xde, 0x8d, 0xb6, 0x36, 0x17, 0xe6}}
 	iidIAudioClient           = guid{0x1cb9ad4c, 0xdbfa, 0x4c32, [8]byte{0xb1, 0x78, 0xc2, 0xf5, 0x68, 0xa7, 0x03, 0xb2}}
 	iidIAudioRenderClient     = guid{0xf294acfc, 0x3146, 0x4483, [8]byte{0xa7, 0xbf, 0xad, 0xdc, 0xa7, 0xc2, 0x60, 0xe2}}
+	iidIAudioClock            = guid{0xcd63314f, 0x3fba, 0x4a1b, [8]byte{0x81, 0x2c, 0xef, 0x96, 0x35, 0x87, 0x28, 0xe7}}
 	ksDataFormatSubtypeFloat  = guid{0x00000003, 0x0000, 0x0010, [8]byte{0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}}
 	ole32                     = syscall.NewLazyDLL("ole32.dll")
 	kernel32                  = syscall.NewLazyDLL("kernel32.dll")
@@ -35,6 +36,8 @@ var (
 	procCreateEventW          = kernel32.NewProc("CreateEventW")
 	procWaitForSingleObject   = kernel32.NewProc("WaitForSingleObject")
 	procCloseHandle           = kernel32.NewProc("CloseHandle")
+	procQueryPerfCounter      = kernel32.NewProc("QueryPerformanceCounter")
+	procQueryPerfFrequency    = kernel32.NewProc("QueryPerformanceFrequency")
 	comInitialized            bool
 	errDefaultDeviceChanged   = errors.New("audio: the default output changed")
 	errAudioClientUnresponded = errors.New("audio: the audio client stopped asking for frames")
@@ -106,6 +109,11 @@ type wasapiDevice struct {
 	checked                    time.Time
 	want                       string // the output asked for, "" for the default
 	fellBack                   bool   // the default, while the one asked for is gone
+
+	// clock is the client's IAudioClock, where it has one, which counts
+	// clockFreq a second.
+	clock     uintptr
+	clockFreq uint64
 
 	rate        int // frames a second the mixer mixes at for the device
 	writeFrames int // frames a write takes: 10 ms
@@ -267,11 +275,52 @@ func (d *wasapiDevice) start() error {
 	if hr := comCall(d.client, 14, uintptr(unsafe.Pointer(&iidIAudioRenderClient)), uintptr(unsafe.Pointer(&d.render))); failed(hr) {
 		return hresult("IAudioClient.GetService", hr)
 	}
+	// Where what is written is heard, to the frame (played); without it,
+	// it is taken to be after all the client holds.
+	if hr := comCall(d.client, 14, uintptr(unsafe.Pointer(&iidIAudioClock)), uintptr(unsafe.Pointer(&d.clock))); failed(hr) {
+		d.clock = 0
+	} else if hr := comCall(d.clock, 3, uintptr(unsafe.Pointer(&d.clockFreq))); failed(hr) || d.clockFreq == 0 {
+		release(d.clock)
+		d.clock = 0
+	}
 	if hr := comCall(d.client, 10); failed(hr) {
 		return hresult("IAudioClient.Start", hr)
 	}
 	d.checked = time.Now()
 	return nil
+}
+
+// played returns how many of the frames written the device has played,
+// as its IAudioClock says, and when: at the time the system's
+// performance counter gives for it.
+func (d *wasapiDevice) played() deviceClock {
+	if d.clock == 0 {
+		return deviceClock{}
+	}
+	var pos, qpc uint64
+	if hr := comCall(d.clock, 4, uintptr(unsafe.Pointer(&pos)), uintptr(unsafe.Pointer(&qpc))); failed(hr) {
+		return deviceClock{}
+	}
+	now := time.Now()
+	var count, freq int64
+	procQueryPerfCounter.Call(uintptr(unsafe.Pointer(&count)))
+	procQueryPerfFrequency.Call(uintptr(unsafe.Pointer(&freq)))
+	ago := time.Duration(0)
+	if freq > 0 && qpc > 0 {
+		// The counter now in 100 ns, as qpc is, without overflowing.
+		hns := count/freq*1e7 + count%freq*1e7/freq
+		ago = time.Duration(hns-int64(qpc)) * 100
+		if ago < 0 || ago > time.Second {
+			ago = 0
+		}
+	}
+	return deviceClock{played: playedFrames(pos, d.clockFreq, d.rate), at: now.Add(-ago), ok: true}
+}
+
+// playedFrames returns position pos of a clock counting freq a second as
+// frames at rate.
+func playedFrames(pos, freq uint64, rate int) int64 {
+	return int64(pos/freq)*int64(rate) + int64(pos%freq)*int64(rate)/int64(freq)
 }
 
 func (d *wasapiDevice) outputFormat() (Format, int, int64) {
@@ -349,10 +398,11 @@ func (d *wasapiDevice) close() {
 	if d.client != 0 {
 		comCall(d.client, 11)
 	}
+	release(d.clock)
 	release(d.render)
 	release(d.client)
 	release(d.enumerator)
-	d.render, d.client, d.enumerator = 0, 0, 0
+	d.clock, d.render, d.client, d.enumerator = 0, 0, 0, 0
 	if d.event != 0 {
 		procCloseHandle.Call(d.event)
 		d.event = 0

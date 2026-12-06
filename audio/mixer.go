@@ -3,6 +3,7 @@ package audio
 import (
 	"math"
 	"slices"
+	"time"
 )
 
 // voices are the voices playing, or fading out, under mu.
@@ -25,12 +26,62 @@ func setOutput(rate int, n int64) {
 	if !testMode {
 		setRateLocked(rate)
 		held, unheard = n, 0
+		opened, clock, clockHeard = mixed, deviceClock{}, 0
+	}
+}
+
+// The device's own clock, under mu, where it has one (a clocked device):
+// the frames mixed when it opened, and what it last said of how many of
+// them it has played.
+var (
+	opened     int64
+	clock      deviceClock
+	clockHeard int64 // the latest heard said by it, which it never goes back from
+)
+
+// deviceClock is what a device said of how far it has played: frames
+// played, at a time.
+type deviceClock struct {
+	played int64
+	at     time.Time
+	ok     bool
+}
+
+// clockNow is the time heard reads the device's clock at; tests replace it.
+var clockNow = time.Now
+
+// clockSlack is how far before what the output holds the device may say
+// it is, as a fraction of a second, a fifth: what it holds past its
+// buffer, as a USB or HDMI output does, but never so far as to take a
+// stall for it.
+const clockSlack = 5
+
+// setClock records what the device said of how far it has played.
+func setClock(c deviceClock) {
+	mu.Lock()
+	defer mu.Unlock()
+	if !testMode {
+		clock = c
 	}
 }
 
 // heard returns the output's frame heard now: the frames mixed before it
-// are.
-func heard() int64 { return mixed - unheard }
+// are. Where the device has a clock, it is where the device says it is,
+// on since then, so that what is heard is followed to the frame and the
+// device's own latency is counted; else the device is taken to hold all
+// it can.
+func heard() int64 {
+	h := mixed - unheard
+	if !clock.ok {
+		return h
+	}
+	at := opened + clock.played + int64(clockNow().Sub(clock.at).Seconds()*float64(outRate))
+	// Read again after each write, it may say a frame or so less than
+	// followed on from before: the device's clock and the system's are
+	// not quite one.
+	clockHeard = max(clockHeard, min(max(at, mixed-held-int64(outRate/clockSlack)), mixed))
+	return clockHeard
+}
 
 // rampFrames is how long volume changes, fades in and fades out take, 5 ms,
 // and declickFrames how long the tail of a stream running late lasts, and

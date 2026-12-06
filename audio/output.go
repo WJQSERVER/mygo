@@ -17,6 +17,13 @@ type device interface {
 	close()
 }
 
+// A clocked device says how far it has played: how many of the frames
+// written to it, and when, read after each write. ok is false where it
+// cannot say.
+type clocked interface {
+	played() deviceClock
+}
+
 // idleClose is how long the output stays open with nothing playing.
 const idleClose = 5 * time.Second
 
@@ -141,6 +148,9 @@ func run() {
 				// Lost, or a null device trying the real one again.
 				break
 			}
+			if cd, ok := dev.(clocked); ok {
+				setClock(cd.played())
+			}
 			if busy {
 				idle = 0
 			} else if idle += per; idleDone(idle, open.Exclusive, yielding(), tail) {
@@ -148,6 +158,7 @@ func run() {
 			}
 		}
 		dev.close()
+		setClock(deviceClock{})
 		setOpenFormat(Format{}, false)
 	}
 }
