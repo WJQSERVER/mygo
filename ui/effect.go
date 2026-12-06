@@ -177,6 +177,12 @@ func (p *Painter) layer(e *node, from Rect, s float32) (cv *Canvas, x0, y0 float
 // the layer then tells how large the layer has to be (keepInk).
 func layerPaint(e *node, dx, dy float32, lifting *node, view Rect) func(cp *Painter) {
 	world := e.world
+	// Those inside turned, rotated or scaled, map their layout through
+	// transforms of their own, in the window's space: moved with the
+	// layout, they must move too, or they draw where the subtree was, off
+	// the bitmap, and a line of words lying on their side in a column
+	// that slid through an effect showed nothing.
+	turned := anyWorld(e)
 	return func(cp *Painter) {
 		e.effecting = true
 		cp.lifting = lifting
@@ -188,9 +194,13 @@ func layerPaint(e *node, dx, dy float32, lifting *node, view Rect) func(cp *Pain
 		// rebased into the layer's space, losing e's own if it has one,
 		// as a layer of e's content.
 		shift(e, dx, dy)
-		unworld(e, world, dx, dy)
+		if turned {
+			unworld(e, world, dx, dy)
+		}
 		cp.element(e)
-		restoreVisual(e)
+		if turned {
+			restoreVisual(e)
+		}
 		shift(e, -dx, -dy)
 		e.effecting = false
 	}
@@ -217,8 +227,8 @@ func (p *Painter) layerOp(cv *Canvas, x0, y0 float32, w, h int, opacity, blur, q
 
 // unworld takes off the transform w of e's subtree, laid out as it moved
 // by (dx, dy): each one's maps its layout, moved, as w's inverse does
-// what it mapped before, so that e itself draws untransformed. An unset w
-// is the identity: the transforms are only conjugated by the shift.
+// what it mapped before, so that e itself draws untransformed. With w
+// unset, each moves with the layout.
 func unworld(e *node, w scene.Affine, dx, dy float32) {
 	inv, ok := w.Inverse()
 	if !ok {
@@ -239,6 +249,19 @@ func unworld(e *node, w scene.Affine, dx, dy float32) {
 		}
 	}
 	walk(e)
+}
+
+// anyWorld reports whether e or any inside it has a transform.
+func anyWorld(e *node) bool {
+	if e.world.Set {
+		return true
+	}
+	for ch := e.first; ch != nil; ch = ch.next {
+		if anyWorld(ch) {
+			return true
+		}
+	}
+	return false
 }
 
 // nearIdentity reports whether m is the identity within rounding, as
