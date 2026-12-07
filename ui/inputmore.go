@@ -278,6 +278,9 @@ type InputEvent struct {
 	Code     KeyCode
 	Mods     Modifiers
 	Repeat   bool
+	// Keypad says the key is one of the numeric keypad, which Key names as
+	// the main one does: Key1 for both 1 and Num 1, KeyEnter for both Enters.
+	Keypad bool
 	// Text of InputText, InputCompose and InputCommand, and Caret the
 	// rune of an InputCompose's caret.
 	Text  string
@@ -341,7 +344,7 @@ func (e *engine) observeEvent(ev *platform.SurfaceEvent) {
 		return
 	}
 	in := InputEvent{Key: Key(ev.Key), Physical: Key(ev.PhysicalKey), Code: KeyCode(ev.Code), Mods: Modifiers(ev.Mods),
-		Repeat: ev.Repeat, Text: ev.Text, Caret: ev.Caret, Button: ev.Button, Clicks: ev.Clicks}
+		Repeat: ev.Repeat, Keypad: ev.Keypad, Text: ev.Text, Caret: ev.Caret, Button: ev.Button, Clicks: ev.Clicks}
 	var at nodeID
 	p := Point{float32(ev.X), float32(ev.Y)}
 	switch ev.Kind {
