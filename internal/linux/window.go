@@ -1052,7 +1052,6 @@ func (w *window) SetProgressBar(state string, value float64) {
 	w.b.updateLauncherEntry()
 }
 
-
 // SetThumbnail does nothing: Linux docks have no taskbar thumbnails.
 func (w *window) SetThumbnail([]byte) {}
 
