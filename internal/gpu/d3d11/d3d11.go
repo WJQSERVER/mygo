@@ -17,8 +17,6 @@ import (
 	"fmt"
 	"image"
 	"os"
-	"slices"
-	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -162,6 +160,24 @@ func call(obj uintptr, i int, args ...uintptr) uintptr {
 	fn := *(*uintptr)(unsafe.Add(ptr(vtbl), i*int(unsafe.Sizeof(uintptr(0)))))
 	var a [16]uintptr
 	a[0] = obj
+	n := copy(a[1:], args)
+	r, _, _ := syscall.SyscallN(fn, a[:n+1]...)
+	return r
+}
+
+// ctxCall calls method i of a device context, as call, without moving
+// what the arguments point to onto the heap: the frame's dozens of calls
+// allocate nothing. A device context calls no Go code back, and ctxCall
+// grows no stack (go:nosplit), so a local whose address is passed stays
+// in place until the call returns; what is on the heap must be held
+// elsewhere meanwhile.
+//
+//go:nosplit
+func ctxCall(ctx uintptr, i int, args ...uintptr) uintptr {
+	vtbl := *(*uintptr)(ptr(ctx))
+	fn := *(*uintptr)(unsafe.Add(ptr(vtbl), i*int(unsafe.Sizeof(uintptr(0)))))
+	var a [12]uintptr
+	a[0] = ctx
 	n := copy(a[1:], args)
 	r, _, _ := syscall.SyscallN(fn, a[:n+1]...)
 	return r
@@ -327,8 +343,13 @@ type Renderer struct {
 	refreshing   bool
 	post         func(func())
 	presentLater func()
-	failed       error
-	wake         func()
+	// refreshedLater posts refreshed (awaitDisplay), once refresher, whose
+	// thread runs awaitLater, waited for the display's refresh.
+	refreshedLater func()
+	refresher      refresher
+	awaitLater     func()
+	failed         error
+	wake           func()
 	// cost is what the last frames cost (latency.go), and wakeLater runs wake on
 	// the main thread, once the screen has room for the frame Ready held back.
 	cost      frameCost
@@ -413,12 +434,6 @@ type Renderer struct {
 	blurred  []texture
 	used     int
 	blurTmp  [2]texture
-	// trimAt and trimFrame are when trimScratch last looked, and the frame
-	// then; backNeed and blurNeed the largest backdrop and blur passes
-	// frames needed since.
-	trimAt             time.Time
-	trimFrame          uint64
-	backNeed, blurNeed image.Point
 
 	b gpu.Builder
 
@@ -438,6 +453,12 @@ type Renderer struct {
 	part      gpu.Part
 	params    presentParameters
 	redrew    redrawn
+	// built holds the methods the builder reads textures with, bound
+	// once rather than in each frame (buildScene).
+	built struct {
+		image, chroma func(*scene.Image) uintptr
+		blurred       func(*scene.Image, scene.Backdrop) uintptr
+	}
 }
 
 // redrawn is how much of a frame was drawn.
@@ -719,10 +740,10 @@ func (r *Renderer) clearWhole(rtv uintptr, s *scene.Scene, clear [4]float32) {
 	if beyond && r.ctx1 == 0 {
 		clear = bg
 	}
-	call(r.ctx, ctxClearRenderTargetView, rtv, uintptr(unsafe.Pointer(&clear[0])))
+	ctxCall(r.ctx, ctxClearRenderTargetView, rtv, uintptr(unsafe.Pointer(&clear[0])))
 	if beyond && r.ctx1 != 0 {
 		parts, n := beyondFrame(s.Width, s.Height, r.bw, r.bh)
-		call(r.ctx1, ctx1ClearView, rtv, uintptr(unsafe.Pointer(&bg[0])), uintptr(unsafe.Pointer(&parts[0])), uintptr(n))
+		ctxCall(r.ctx1, ctx1ClearView, rtv, uintptr(unsafe.Pointer(&bg[0])), uintptr(unsafe.Pointer(&parts[0])), uintptr(n))
 	}
 }
 
@@ -819,6 +840,8 @@ const releaseWait = 2 * time.Second
 
 // Release frees the renderer's GPU objects.
 func (r *Renderer) Release() {
+	// The thread waiting for the display ends once its wait does.
+	r.refresher.stop()
 	if ended := r.asideEnded; ended != nil {
 		// The call another goroutine makes to the swap chain returns
 		// before the swap chain goes. DXGI may send the window a message
@@ -846,8 +869,8 @@ func (r *Renderer) Release() {
 		procKillTimer.Call(r.hwnd, settleTimer)
 	}
 	if r.ctx != 0 {
-		call(r.ctx, ctxClearState)
-		call(r.ctx, ctxFlush)
+		ctxCall(r.ctx, ctxClearState)
+		ctxCall(r.ctx, ctxFlush)
 	}
 	for _, t := range r.images {
 		freeTexture(t)
@@ -1027,7 +1050,6 @@ func (r *Renderer) Render(s *scene.Scene) error {
 	if err != nil {
 		return err
 	}
-	r.trimScratch()
 	if !drawn {
 		if !r.presentsUncapped() {
 			r.waitRefresh()
@@ -1068,7 +1090,7 @@ func (r *Renderer) Render(s *scene.Scene) error {
 			// The screen has no room for the frame yet: it presents once it
 			// has, while the main thread does something else, and the GPU
 			// draws it.
-			call(r.ctx, ctxFlush)
+			ctxCall(r.ctx, ctxFlush)
 			r.pending = true
 			r.lat.waitThen(r.presentLater)
 			return nil
@@ -1146,6 +1168,7 @@ func (r *Renderer) drawFrame(s *scene.Scene) (bool, error) {
 				return false, nil
 			}
 			part, r.redrew = &r.part, redrewPart
+			r.b.BoundBatches(r.diff.Bounds())
 		}
 	}
 	r.held = false
@@ -1255,8 +1278,16 @@ func (r *Renderer) drawScene(s *scene.Scene, b *gpu.Builder, rtv uintptr) error 
 // buildScene builds the instances of s with b, with the textures they
 // read, for the render target r.drawing, and returns the scene built.
 func (r *Renderer) buildScene(s *scene.Scene, b *gpu.Builder) (*scene.Scene, error) {
-	b.BlurredImage, b.Chroma = r.blurImage, r.chromaView
-	s = b.Build(s, r.imageView)
+	if b == &r.b {
+		// The frames' builder replays what did not change since the last
+		// frame, as the Differ finds it (gpu.Builder.Differ).
+		b.Differ = &r.diff
+	}
+	if r.built.image == nil {
+		r.built.image, r.built.chroma, r.built.blurred = r.imageView, r.chromaView, r.blurImage
+	}
+	b.BlurredImage, b.Chroma = r.built.blurred, r.built.chroma
+	s = b.Build(s, r.built.image)
 	b.BlurredImage, b.Chroma = nil, nil
 	if err := r.syncStops(b); err != nil {
 		return nil, err
@@ -1276,7 +1307,14 @@ func (r *Renderer) drawBuilt(s *scene.Scene, b *gpu.Builder, rtv uintptr, part *
 		return nil
 	}
 
-	// Upload the instances, growing the buffer as needed.
+	whole := [1]gpu.Scissor{{Right: int32(s.Width), Bottom: int32(s.Height)}}
+	areas := whole[:]
+	if part != nil {
+		areas = part.Rects
+	}
+	// Upload the instances, growing the buffer as needed: in a frame
+	// drawn in part, those of the batches that draw in it alone, where
+	// they are in the buffer, whose rest the batches skipped do not read.
 	if n := len(b.Instances); n > 0 {
 		if n > r.instCap {
 			free(&r.instBuf)
@@ -1289,23 +1327,37 @@ func (r *Renderer) drawBuilt(s *scene.Scene, b *gpu.Builder, rtv uintptr, part *
 			r.instCap = capacity
 		}
 		var m mapped
-		if hr := call(r.ctx, ctxMap, r.instBuf, 0, mapWriteDiscard, 0, uintptr(unsafe.Pointer(&m))); failed(hr) {
+		if hr := ctxCall(r.ctx, ctxMap, r.instBuf, 0, mapWriteDiscard, 0, uintptr(unsafe.Pointer(&m))); failed(hr) {
 			return fmt.Errorf("d3d11: cannot map the instance buffer: %#x", uint32(hr))
 		}
 		dst := unsafe.Slice((*gpu.Instance)(ptr(m.Data)), n)
-		copy(dst, b.Instances)
-		call(r.ctx, ctxUnmap, r.instBuf, 0)
+		if part == nil {
+			copy(dst, b.Instances)
+		} else {
+			from, to := 0, 0 // the run of instances to copy next
+			for i := range b.Batches {
+				bt := &b.Batches[i]
+				if bt.Count == 0 || !meets(b.Within(i, bt.Scissor), areas) {
+					continue
+				}
+				if bt.Start != to {
+					copy(dst[from:to], b.Instances[from:to])
+					from = bt.Start
+				}
+				to = bt.Start + bt.Count
+			}
+			copy(dst[from:to], b.Instances[from:to])
+		}
+		ctxCall(r.ctx, ctxUnmap, r.instBuf, 0)
 	}
 	globals := [4]float32{float32(s.Width), float32(s.Height), 0, 0}
-	call(r.ctx, ctxUpdateSubresource, r.cbuf, 0, 0, uintptr(unsafe.Pointer(&globals[0])), 0, 0)
+	ctxCall(r.ctx, ctxUpdateSubresource, r.cbuf, 0, 0, uintptr(unsafe.Pointer(&globals[0])), 0, 0)
 
 	ctx := r.ctx
-	call(ctx, ctxOMSetRenderTargets, 1, uintptr(unsafe.Pointer(&rtv)), 0)
+	ctxCall(ctx, ctxOMSetRenderTargets, 1, uintptr(unsafe.Pointer(&rtv)), 0)
 	clear := s.Clear.Premul(1)
-	areas := []gpu.Scissor{{Right: int32(s.Width), Bottom: int32(s.Height)}}
 	if part != nil {
-		areas = part.Rects
-		call(r.ctx1, ctx1ClearView, rtv, uintptr(unsafe.Pointer(&clear[0])), uintptr(unsafe.Pointer(&areas[0])), uintptr(len(areas)))
+		ctxCall(r.ctx1, ctx1ClearView, rtv, uintptr(unsafe.Pointer(&clear[0])), uintptr(unsafe.Pointer(&areas[0])), uintptr(len(areas)))
 	} else {
 		r.clearWhole(rtv, s, clear)
 	}
@@ -1314,14 +1366,14 @@ func (r *Renderer) drawBuilt(s *scene.Scene, b *gpu.Builder, rtv uintptr, part *
 			defer r.cost.end(ctx, q)
 		}
 	}
-	call(ctx, ctxRSSetState, r.raster)
-	call(ctx, ctxIASetPrimitiveTopology, topologyTriangleStrip)
+	ctxCall(ctx, ctxRSSetState, r.raster)
+	ctxCall(ctx, ctxIASetPrimitiveTopology, topologyTriangleStrip)
 	r.bindState(s, 0)
 	bound, vs, ps, blend, shaders := uintptr(0), r.vs, r.ps, r.blend, false
 	mask, scissor := ^uintptr(0), gpu.Scissor{} // what no batch has, to bind the first's
 	for i := range b.Batches {
 		bt := &b.Batches[i]
-		if bt.Count == 0 || !meets(bt.Scissor, areas) {
+		if bt.Count == 0 || !meets(b.Within(i, bt.Scissor), areas) {
 			continue
 		}
 		wantVS, want, wantBlend := r.pipeline(bt)
@@ -1336,27 +1388,27 @@ func (r *Renderer) drawBuilt(s *scene.Scene, b *gpu.Builder, rtv uintptr, part *
 		}
 		if wantVS != vs {
 			vs = wantVS
-			call(ctx, ctxVSSetShader, vs, 0, 0)
+			ctxCall(ctx, ctxVSSetShader, vs, 0, 0)
 		}
 		if want != ps {
 			ps = want
-			call(ctx, ctxPSSetShader, ps, 0, 0)
+			ctxCall(ctx, ctxPSSetShader, ps, 0, 0)
 		}
 		if wantBlend != blend {
 			blend = wantBlend
-			call(ctx, ctxOMSetBlendState, blend, 0, 0xffffffff)
+			ctxCall(ctx, ctxOMSetBlendState, blend, 0, 0xffffffff)
 		}
 		if bt.Image != 0 && bt.Image != bound {
 			bound = bt.Image
-			call(ctx, ctxPSSetShaderResources, 2, 1, uintptr(unsafe.Pointer(&bound)))
+			ctxCall(ctx, ctxPSSetShaderResources, 2, 1, uintptr(unsafe.Pointer(&bound)))
 			if bt.Chroma != 0 {
 				chroma := bt.Chroma
-				call(ctx, ctxPSSetShaderResources, 11, 1, uintptr(unsafe.Pointer(&chroma)))
+				ctxCall(ctx, ctxPSSetShaderResources, 11, 1, uintptr(unsafe.Pointer(&chroma)))
 			}
 		}
 		if bt.ClipMask != mask {
 			mask = bt.ClipMask
-			call(ctx, ctxPSSetShaderResources, 5, 1, uintptr(unsafe.Pointer(&mask)))
+			ctxCall(ctx, ctxPSSetShaderResources, 5, 1, uintptr(unsafe.Pointer(&mask)))
 		}
 		if bt.Shader != nil {
 			if err := r.bindShader(*bt); err != nil {
@@ -1373,15 +1425,15 @@ func (r *Renderer) drawBuilt(s *scene.Scene, b *gpu.Builder, rtv uintptr, part *
 			}
 			if sc != scissor {
 				scissor = sc
-				call(ctx, ctxRSSetScissorRects, 1, uintptr(unsafe.Pointer(&sc)))
+				ctxCall(ctx, ctxRSSetScissorRects, 1, uintptr(unsafe.Pointer(&sc)))
 			}
-			call(ctx, ctxDrawInstanced, 4, uintptr(bt.Count), 0, uintptr(bt.Start))
+			ctxCall(ctx, ctxDrawInstanced, 4, uintptr(bt.Count), 0, uintptr(bt.Start))
 		}
 	}
 	if shaders {
 		// Images may be drawn into next, as canvases.
 		var none [4]uintptr
-		call(ctx, ctxPSSetShaderResources, 6, 4, uintptr(unsafe.Pointer(&none[0])))
+		ctxCall(ctx, ctxPSSetShaderResources, 6, 4, uintptr(unsafe.Pointer(&none[0])))
 	}
 	return nil
 }
@@ -1474,12 +1526,12 @@ func (r *Renderer) bindShader(b gpu.Batch) error {
 			r.shaderCBSize = n
 		}
 		var m mapped
-		if hr := call(r.ctx, ctxMap, r.shaderCB, 0, mapWriteDiscard, 0, uintptr(unsafe.Pointer(&m))); failed(hr) {
+		if hr := ctxCall(r.ctx, ctxMap, r.shaderCB, 0, mapWriteDiscard, 0, uintptr(unsafe.Pointer(&m))); failed(hr) {
 			return fmt.Errorf("d3d11: cannot map the constant buffer of shaders: %#x", uint32(hr))
 		}
 		copy(unsafe.Slice((*byte)(ptr(m.Data)), n), r.shaderBytes)
-		call(r.ctx, ctxUnmap, r.shaderCB, 0)
-		call(r.ctx, ctxPSSetConstantBuffers, 2, 1, uintptr(unsafe.Pointer(&r.shaderCB)))
+		ctxCall(r.ctx, ctxUnmap, r.shaderCB, 0)
+		ctxCall(r.ctx, ctxPSSetConstantBuffers, 2, 1, uintptr(unsafe.Pointer(&r.shaderCB)))
 	}
 	views := b.Textures
 	if b.Backdrop != 0 {
@@ -1487,7 +1539,7 @@ func (r *Renderer) bindShader(b gpu.Batch) error {
 		// BackdropImage.
 		views[gpu.BackdropImage] = r.backdrop[0].srv
 	}
-	call(r.ctx, ctxPSSetShaderResources, 6, 4, uintptr(unsafe.Pointer(&views[0])))
+	ctxCall(r.ctx, ctxPSSetShaderResources, 6, 4, uintptr(unsafe.Pointer(&views[0])))
 	return nil
 }
 
@@ -1532,20 +1584,20 @@ func (r *Renderer) effectShader(e *scene.Effect) uintptr {
 // buffer, with the backdrop of an effect.
 func (r *Renderer) bindState(s *scene.Scene, backdrop uintptr) {
 	ctx := r.ctx
-	call(ctx, ctxOMSetRenderTargets, 1, uintptr(unsafe.Pointer(&r.drawing)), 0)
+	ctxCall(ctx, ctxOMSetRenderTargets, 1, uintptr(unsafe.Pointer(&r.drawing)), 0)
 	vp := viewport{W: float32(s.Width), H: float32(s.Height), MaxDepth: 1}
-	call(ctx, ctxRSSetViewports, 1, uintptr(unsafe.Pointer(&vp)))
-	call(ctx, ctxOMSetBlendState, r.blend, 0, 0xffffffff)
-	call(ctx, ctxIASetInputLayout, r.layout)
+	ctxCall(ctx, ctxRSSetViewports, 1, uintptr(unsafe.Pointer(&vp)))
+	ctxCall(ctx, ctxOMSetBlendState, r.blend, 0, 0xffffffff)
+	ctxCall(ctx, ctxIASetInputLayout, r.layout)
 	stride, offset := uint32(gpu.InstanceSize), uint32(0)
-	call(ctx, ctxIASetVertexBuffers, 0, 1, uintptr(unsafe.Pointer(&r.instBuf)), uintptr(unsafe.Pointer(&stride)), uintptr(unsafe.Pointer(&offset)))
-	call(ctx, ctxVSSetShader, r.vs, 0, 0)
-	call(ctx, ctxVSSetConstantBuffers, 0, 1, uintptr(unsafe.Pointer(&r.cbuf)))
-	call(ctx, ctxPSSetShader, r.ps, 0, 0)
-	call(ctx, ctxPSSetSamplers, 0, 1, uintptr(unsafe.Pointer(&r.samp)))
+	ctxCall(ctx, ctxIASetVertexBuffers, 0, 1, uintptr(unsafe.Pointer(&r.instBuf)), uintptr(unsafe.Pointer(&stride)), uintptr(unsafe.Pointer(&offset)))
+	ctxCall(ctx, ctxVSSetShader, r.vs, 0, 0)
+	ctxCall(ctx, ctxVSSetConstantBuffers, 0, 1, uintptr(unsafe.Pointer(&r.cbuf)))
+	ctxCall(ctx, ctxPSSetShader, r.ps, 0, 0)
+	ctxCall(ctx, ctxPSSetSamplers, 0, 1, uintptr(unsafe.Pointer(&r.samp)))
 	views := [4]uintptr{r.mask.srv, r.color.srv, 0, backdrop}
-	call(ctx, ctxPSSetShaderResources, 0, 4, uintptr(unsafe.Pointer(&views[0])))
-	call(ctx, ctxPSSetShaderResources, 10, 1, uintptr(unsafe.Pointer(&r.stopsSRV)))
+	ctxCall(ctx, ctxPSSetShaderResources, 0, 4, uintptr(unsafe.Pointer(&views[0])))
+	ctxCall(ctx, ctxPSSetShaderResources, 10, 1, uintptr(unsafe.Pointer(&r.stopsSRV)))
 }
 
 // syncStops uploads the stops of the gradients b built into r.stops,
@@ -1595,8 +1647,6 @@ func (r *Renderer) blurImage(img *scene.Image, bk scene.Backdrop) uintptr {
 	}
 	out := &r.blurred[r.used]
 	r.used++
-	out.lastFrame, r.blurTmp[0].lastFrame, r.blurTmp[1].lastFrame = r.frame, r.frame, r.frame
-	r.blurNeed = image.Pt(max(r.blurNeed.X, w), max(r.blurNeed.Y, h))
 	if out.tex == 0 || out.w != w || out.h != h {
 		if r.newTarget(out, w, h, true) != nil {
 			return 0
@@ -1605,13 +1655,13 @@ func (r *Renderer) blurImage(img *scene.Image, bk scene.Backdrop) uintptr {
 	ctx := r.ctx
 	// No texture drawn into may be bound for reading.
 	var none [5]uintptr
-	call(ctx, ctxPSSetShaderResources, 0, 5, uintptr(unsafe.Pointer(&none[0])))
-	call(ctx, ctxOMSetBlendState, 0, 0, 0xffffffff)
-	call(ctx, ctxRSSetState, r.raster)
-	call(ctx, ctxIASetPrimitiveTopology, topologyTriangleStrip)
-	call(ctx, ctxIASetInputLayout, 0)
-	call(ctx, ctxVSSetShader, r.passVS, 0, 0)
-	call(ctx, ctxPSSetConstantBuffers, 1, 1, uintptr(unsafe.Pointer(&r.passCB)))
+	ctxCall(ctx, ctxPSSetShaderResources, 0, 5, uintptr(unsafe.Pointer(&none[0])))
+	ctxCall(ctx, ctxOMSetBlendState, 0, 0, 0xffffffff)
+	ctxCall(ctx, ctxRSSetState, r.raster)
+	ctxCall(ctx, ctxIASetPrimitiveTopology, topologyTriangleStrip)
+	ctxCall(ctx, ctxIASetInputLayout, 0)
+	ctxCall(ctx, ctxVSSetShader, r.passVS, 0, 0)
+	ctxCall(ctx, ctxPSSetConstantBuffers, 1, 1, uintptr(unsafe.Pointer(&r.passCB)))
 	if bk.Radius == 0 {
 		r.pass(r.downPS, src, out, w, h, gpu.ImageDownPass(bk))
 		return out.srv
@@ -1629,16 +1679,16 @@ func (r *Renderer) readBackdrop(bk scene.Backdrop) {
 	ctx := r.ctx
 	// No texture drawn into may be bound for reading.
 	var none [5]uintptr
-	call(ctx, ctxPSSetShaderResources, 0, 5, uintptr(unsafe.Pointer(&none[0])))
+	ctxCall(ctx, ctxPSSetShaderResources, 0, 5, uintptr(unsafe.Pointer(&none[0])))
 	var back uintptr
 	call(r.drawing, viewGetResource, uintptr(unsafe.Pointer(&back)))
 	from := box{Left: uint32(bk.Area.Min.X), Top: uint32(bk.Area.Min.Y), Right: uint32(bk.Area.Max.X), Bottom: uint32(bk.Area.Max.Y), Back: 1}
-	call(ctx, ctxCopySubresourceRegion, r.grab.tex, 0, 0, 0, 0, back, 0, uintptr(unsafe.Pointer(&from)))
+	ctxCall(ctx, ctxCopySubresourceRegion, r.grab.tex, 0, 0, 0, 0, back, 0, uintptr(unsafe.Pointer(&from)))
 	free(&back)
-	call(ctx, ctxOMSetBlendState, 0, 0, 0xffffffff)
-	call(ctx, ctxIASetInputLayout, 0)
-	call(ctx, ctxVSSetShader, r.passVS, 0, 0)
-	call(ctx, ctxPSSetConstantBuffers, 1, 1, uintptr(unsafe.Pointer(&r.passCB)))
+	ctxCall(ctx, ctxOMSetBlendState, 0, 0, 0xffffffff)
+	ctxCall(ctx, ctxIASetInputLayout, 0)
+	ctxCall(ctx, ctxVSSetShader, r.passVS, 0, 0)
+	ctxCall(ctx, ctxPSSetConstantBuffers, 1, 1, uintptr(unsafe.Pointer(&r.passCB)))
 	w, h := bk.Size()
 	r.pass(r.downPS, r.grab.srv, &r.backdrop[0], w, h, gpu.DownPass(bk, [2]int32{int32(bk.Area.Min.X), int32(bk.Area.Min.Y)}))
 	if bk.Radius > 0 {
@@ -1650,17 +1700,17 @@ func (r *Renderer) readBackdrop(bk scene.Backdrop) {
 // pass draws ps into the w×h texels at the start of dst, reading src.
 func (r *Renderer) pass(ps, src uintptr, dst *texture, w, h int, p gpu.Pass) {
 	ctx := r.ctx
-	call(ctx, ctxUpdateSubresource, r.passCB, 0, 0, uintptr(unsafe.Pointer(&p)), 0, 0)
-	call(ctx, ctxOMSetRenderTargets, 1, uintptr(unsafe.Pointer(&dst.rtv)), 0)
+	ctxCall(ctx, ctxUpdateSubresource, r.passCB, 0, 0, uintptr(unsafe.Pointer(&p)), 0, 0)
+	ctxCall(ctx, ctxOMSetRenderTargets, 1, uintptr(unsafe.Pointer(&dst.rtv)), 0)
 	vp := viewport{W: float32(dst.w), H: float32(dst.h), MaxDepth: 1}
-	call(ctx, ctxRSSetViewports, 1, uintptr(unsafe.Pointer(&vp)))
+	ctxCall(ctx, ctxRSSetViewports, 1, uintptr(unsafe.Pointer(&vp)))
 	sc := gpu.Scissor{Right: int32(w), Bottom: int32(h)}
-	call(ctx, ctxRSSetScissorRects, 1, uintptr(unsafe.Pointer(&sc)))
-	call(ctx, ctxPSSetShader, ps, 0, 0)
-	call(ctx, ctxPSSetShaderResources, 4, 1, uintptr(unsafe.Pointer(&src)))
-	call(ctx, ctxDrawInstanced, 4, 1, 0, 0)
+	ctxCall(ctx, ctxRSSetScissorRects, 1, uintptr(unsafe.Pointer(&sc)))
+	ctxCall(ctx, ctxPSSetShader, ps, 0, 0)
+	ctxCall(ctx, ctxPSSetShaderResources, 4, 1, uintptr(unsafe.Pointer(&src)))
+	ctxCall(ctx, ctxDrawInstanced, 4, 1, 0, 0)
 	var none uintptr
-	call(ctx, ctxPSSetShaderResources, 4, 1, uintptr(unsafe.Pointer(&none)))
+	ctxCall(ctx, ctxPSSetShaderResources, 4, 1, uintptr(unsafe.Pointer(&none)))
 }
 
 // fitBackdrop makes the textures of backdrops as large as the scene built
@@ -1670,10 +1720,6 @@ func (r *Renderer) fitBackdrop(b *gpu.Builder) error {
 	aw, ah := 0, 0
 	for _, bk := range b.Backdrops {
 		aw, ah = max(aw, bk.Area.Dx()), max(ah, bk.Area.Dy())
-	}
-	if len(b.Backdrops) > 0 {
-		r.grab.lastFrame, r.backdrop[0].lastFrame, r.backdrop[1].lastFrame = r.frame, r.frame, r.frame
-		r.backNeed = image.Pt(max(r.backNeed.X, w, aw), max(r.backNeed.Y, h, ah))
 	}
 	// Somewhat larger, so that a pane growing does not make them again
 	// every frame.
@@ -1745,6 +1791,8 @@ func (r *Renderer) SetPost(post func(func())) {
 	r.post = post
 	r.presentLater = func() { post(r.presentPending) }
 	r.wakeLater = func() { post(r.woke) }
+	r.refreshedLater = func() { post(r.refreshed) }
+	r.awaitLater = r.refresher.await
 	r.cost.readPeriod()
 	if !r.cost.makeQueries(r.device) {
 		// Nothing tells what frames cost: they build ahead.
@@ -1753,7 +1801,7 @@ func (r *Renderer) SetPost(post func(func())) {
 }
 
 // presentPending presents the frame drawn while the screen had no room
-// for it, waiting for room when called before the goroutine waiting for
+// for it, waiting for room when called before the thread waiting for
 // it is done.
 func (r *Renderer) presentPending() {
 	if !r.pending {
@@ -1787,45 +1835,15 @@ func (r *Renderer) woke() {
 // least and at most most.
 var awaitRefresh = func(least, most time.Duration) {
 	start := time.Now()
-	timer := time.NewTimer(most)
-	defer timer.Stop()
-	select {
-	case <-dwmFlushed():
-	case <-timer.C:
-	}
+	awaitComposed(most)
 	if d := least - time.Since(start); d > 0 {
-		time.Sleep(d)
+		sleepFor(d)
 	}
-}
-
-// dwmFlush is the wait on DwmFlush under way, which every wait for a refresh
-// shares, one that outlasted its bounds included: a window manager that takes
-// its time holds one thread, not one for each frame meanwhile.
-var dwmFlush struct {
-	sync.Mutex
-	done chan struct{}
-}
-
-// dwmFlushed returns a channel that closes once the window manager composed.
-func dwmFlushed() <-chan struct{} {
-	dwmFlush.Lock()
-	defer dwmFlush.Unlock()
-	if dwmFlush.done == nil {
-		done := make(chan struct{})
-		dwmFlush.done = done
-		go func() {
-			dwmFlushCall()
-			dwmFlush.Lock()
-			dwmFlush.done = nil
-			dwmFlush.Unlock()
-			close(done)
-		}()
-	}
-	return dwmFlush.done
 }
 
 // dwmFlushCall returns once DWM composed (DwmFlush); tests replace it.
-var dwmFlushCall = func() { procDwmFlush.Call() }
+// SyscallN, not Call: making Call's error allocates.
+var dwmFlushCall = func() { syscall.SyscallN(procDwmFlush.Addr()) }
 
 // waitShown has a frame of a new size wait for DWM to show it (Render):
 // paced, on the main thread until it has; uncapped, at most two refreshes,
@@ -1848,7 +1866,7 @@ const (
 
 // waitRefresh has the frame following one that changed nothing, which
 // presents nothing to wait for, wait for the display's next refresh as a
-// frame presented would (Ready), a goroutine waiting for it meanwhile:
+// frame presented would (Ready), a thread waiting for it meanwhile:
 // otherwise frames that change nothing, as an animation's moving less than
 // a pixel, follow each other as fast as the main thread draws them.
 func (r *Renderer) waitRefresh() {
@@ -1864,18 +1882,43 @@ func (r *Renderer) waitComposed() {
 	r.awaitDisplay(period/2, 2*period)
 }
 
-// awaitDisplay has a goroutine wait for the display's next refresh, within its
-// bounds, and tell Ready's caller on the main thread.
+// awaitDisplay has the renderer's thread waiting for the display (waiter.go)
+// wait for its next refresh, within its bounds, and tell Ready's caller on the
+// main thread.
 func (r *Renderer) awaitDisplay(least, most time.Duration) {
 	if r.post == nil || r.refreshing {
 		return
 	}
 	r.refreshing = true
-	post := r.post
-	go func() {
-		awaitRefresh(least, most)
-		post(r.refreshed)
-	}()
+	f := &r.refresher
+	f.mu.Lock()
+	f.least, f.most, f.then = least, most, r.refreshedLater
+	f.mu.Unlock()
+	if !f.wake(r.awaitLater) {
+		// No thread: a goroutine waits.
+		later := r.refreshedLater
+		go func() {
+			awaitRefresh(least, most)
+			later()
+		}()
+	}
+}
+
+// refresher waits for the display on a thread of its own (awaitDisplay):
+// within least and most, then posting then.
+type refresher struct {
+	waiter
+	least, most time.Duration
+	then        func()
+}
+
+// await is what the refresher's thread runs each time it is woken.
+func (f *refresher) await() {
+	f.mu.Lock()
+	least, most, then := f.least, f.most, f.then
+	f.mu.Unlock()
+	awaitRefresh(least, most)
+	then()
 }
 
 // refreshed runs on the main thread once the refresh waitRefresh waited
@@ -1941,7 +1984,6 @@ func (r *Renderer) show(sync uintptr) error {
 		// present uncapped again (uncapped.go).
 		r.gaveUp = false
 	}
-	r.trimImages(imageCacheLimit)
 	if r.frame-r.swept >= sweepEvery {
 		r.swept = r.frame
 		r.sweep()
@@ -1979,138 +2021,6 @@ var presentCall = func(swapChain, sync, flags uintptr, params *presentParameters
 		return call(swapChain, scPresent1, sync, flags, uintptr(unsafe.Pointer(params)))
 	}
 	return call(swapChain, scPresent, sync, flags)
-}
-
-// imageCacheLimit bounds retained RGBA textures, apart from those needed
-// by the current frame. Live images must survive until drawing completes.
-const imageCacheLimit = 32 << 20
-
-// trimImages drops the least recently drawn images until they fit. An idle
-// window passes zero so unused covers go even when no more frames arrive.
-func (r *Renderer) trimImages(limit int) {
-	var total int
-	for _, t := range r.images {
-		total += t.w * t.h * 4
-	}
-	if total <= limit {
-		return
-	}
-	type entry struct {
-		id uint64
-		t  *texture
-	}
-	var old []entry
-	for id, t := range r.images {
-		if t.lastFrame != r.frame {
-			old = append(old, entry{id, t})
-		}
-	}
-	slices.SortFunc(old, func(a, b entry) int {
-		if a.t.lastFrame < b.t.lastFrame {
-			return -1
-		}
-		if a.t.lastFrame > b.t.lastFrame {
-			return 1
-		}
-		return 0
-	})
-	for _, e := range old {
-		if total <= limit {
-			break
-		}
-		total -= e.t.w * e.t.h * 4
-		free(&e.t.srv)
-		free(&e.t.tex)
-		delete(r.images, e.id)
-	}
-}
-
-// Idle releases textures left by earlier frames without waiting for more
-// frames. The swap chain keeps the displayed pixels; scratch targets and
-// atlas copies can be made again when the window next draws.
-func (r *Renderer) Idle() {
-	r.trimImages(0)
-	if r.pending {
-		return
-	}
-	if r.ctx != 0 {
-		// Bound views own references too. Invalidate partial drawing so the
-		// next frame restores the state cleared here and draws in full.
-		call(r.ctx, ctxClearState)
-		call(r.ctx, ctxFlush)
-	}
-	r.held = false
-	r.b.Idle()
-	r.sweep()
-	for id, t := range r.canvases {
-		if t.lastFrame != r.frame {
-			freeCanvas(t)
-			delete(r.canvases, id)
-		} else {
-			t.b.Idle()
-		}
-	}
-	for _, t := range []*texture{&r.mask, &r.color, &r.grab, &r.backdrop[0], &r.backdrop[1], &r.blurTmp[0], &r.blurTmp[1]} {
-		free(&t.rtv)
-		free(&t.srv)
-		free(&t.tex)
-		*t = texture{}
-	}
-	for i := range r.blurred {
-		t := &r.blurred[i]
-		free(&t.rtv)
-		free(&t.srv)
-		free(&t.tex)
-	}
-	r.blurred = nil
-}
-
-// scratchIdle is how long the scratch targets of backdrops and blurs go
-// unused, or larger than needed, before trimScratch lets them go.
-const scratchIdle = 3 * time.Second
-
-// trimScratch frees the scratch targets no frame used since it last
-// looked, scratchIdle or more ago, and those much larger than frames
-// needed since: a window that keeps drawing, as one whose progress moves
-// every second does, never comes to Idle, and would keep those a view
-// once shown (a blurred page, a wide glass) made, window-sized, for good.
-// They are made again, as large as needed, when a frame next uses them.
-func (r *Renderer) trimScratch() {
-	now := time.Now()
-	if now.Sub(r.trimAt) < scratchIdle {
-		return
-	}
-	since, back, blur := r.trimFrame, r.backNeed, r.blurNeed
-	r.trimAt, r.trimFrame, r.backNeed, r.blurNeed = now, r.frame, image.Point{}, image.Point{}
-	if since == 0 {
-		return
-	}
-	drop := func(t *texture, need image.Point) {
-		// Grown by a quarter when made: twice the area needed is too large.
-		if t.tex != 0 && (t.lastFrame < since || t.w*t.h > 2*need.X*need.Y) {
-			free(&t.rtv)
-			free(&t.srv)
-			free(&t.tex)
-			*t = texture{}
-		}
-	}
-	drop(&r.grab, back)
-	drop(&r.backdrop[0], back)
-	drop(&r.backdrop[1], back)
-	drop(&r.blurTmp[0], blur)
-	drop(&r.blurTmp[1], blur)
-	n := len(r.blurred)
-	for n > 0 && r.blurred[n-1].lastFrame < since {
-		t := &r.blurred[n-1]
-		free(&t.rtv)
-		free(&t.srv)
-		free(&t.tex)
-		n--
-	}
-	clear(r.blurred[n:])
-	r.blurred = r.blurred[:n]
-	// And the canvases the app let go of since, which wait for a sweep.
-	r.sweep()
 }
 
 // FrameInfo describes the last frame for MYGO_FRAME_STATS.
@@ -2171,7 +2081,7 @@ func (r *Renderer) TrimIdleImages() {
 	if removed {
 		// Direct3D can defer destruction until more work is submitted.
 		// An idle window may not submit another frame.
-		call(r.ctx, ctxFlush)
+		ctxCall(r.ctx, ctxFlush)
 	}
 }
 
