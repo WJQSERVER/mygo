@@ -377,6 +377,32 @@ func (v *virtual[T, K]) setRowPlace(i int, off float64) {
 	v.e.mark(v.id, dirtyWindow|dirtyPaint|dirtyAccess)
 }
 
+// rowPlaceKey is the anchor row's key, where one is known.
+func (v *virtual[T, K]) rowPlaceKey() (any, bool) {
+	if v.n <= 0 || v.anchor < 0 || v.anchor >= v.n {
+		return nil, false
+	}
+	return v.keyOf(v.at(v.anchor)), true
+}
+
+// setRowPlaceKey shows the row of key at the top of the view, off DIPs
+// into it: the index is where it was, the key where it is found again
+// when the items sync (rows above it may have come or gone).
+func (v *virtual[T, K]) setRowPlaceKey(i int, off float64, key any) {
+	v.anchor, v.off, v.keyed = max(i, 0), max(off, 0), false
+	if k, ok := key.(K); ok {
+		v.anchorKey, v.keyed = k, true
+		// The items are already known here (only their placing may
+		// not have run): find the row now, so the place is right
+		// whether or not a sync follows.
+		if j, found := v.find(k, v.anchor, true); found {
+			v.anchor = j
+		}
+		v.stale = true
+	}
+	v.e.mark(v.id, dirtyWindow|dirtyPaint|dirtyAccess)
+}
+
 // scrollBy moves the view by dy, as far as the content goes as known.
 func (v *virtual[T, K]) scrollBy(dy float64) bool {
 	if dy > 0 && v.following && v.lagFrom > 0 {
@@ -824,6 +850,7 @@ func (v *virtual[T, K]) sync() {
 		// load. Sorted far away, the view stays where it was.
 		if i, ok := v.find(v.anchorKey, v.anchor, false); ok {
 			v.anchor = i
+		} else {
 		}
 	}
 	// A row holding the focus finds its item again, wherever it went; the

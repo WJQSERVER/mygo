@@ -33,11 +33,14 @@ type ScrollState struct {
 }
 
 // rowPlace is where a virtual list shows its rows: row i at the top of
-// its view, off DIPs into it.
+// its view, off DIPs into it, and the key of that row when the list
+// knows it (rows may have come or gone above it since).
 type rowPlace struct {
-	i   int
-	off float64
-	ok  bool
+	i      int
+	off    float64
+	ok     bool
+	key    any
+	hasKey bool
 }
 
 // rowPlacer is a virtual list, which tells and takes where it shows its
@@ -45,6 +48,14 @@ type rowPlace struct {
 type rowPlacer interface {
 	rowPlace() (i int, off float64)
 	setRowPlace(i int, off float64)
+}
+
+// rowKeyPlacer is a rowPlacer that also tells and takes the anchor
+// row's key, so a list shown again finds its row by key where rows
+// above it came or went since (setRowPlace alone only knows indexes).
+type rowKeyPlacer interface {
+	rowPlaceKey() (any, bool)
+	setRowPlaceKey(i int, off float64, key any)
 }
 
 // scrollPlace is where a container scrolls, as ScrollState reads it.
@@ -175,7 +186,11 @@ func (s *ScrollState) apply(e *engine, id nodeID) {
 	if rp, ok := e.x(id).virt.(rowPlacer); ok && s.wantRow && virtualList(e.x(id)) != nil {
 		// A list shown again: the row it showed at the top, where it was.
 		s.want, s.wantA, s.wantRow = false, nil, false
-		rp.setRowPlace(s.row.i, s.row.off)
+		if kp, isKeyed := rp.(rowKeyPlacer); isKeyed && s.row.hasKey {
+			kp.setRowPlaceKey(s.row.i, s.row.off, s.row.key)
+		} else {
+			rp.setRowPlace(s.row.i, s.row.off)
+		}
 		e.layout()
 		return
 	}
@@ -202,6 +217,10 @@ func (s *ScrollState) write(e *engine, id nodeID) {
 	if rp, ok := e.ext[id].virt.(rowPlacer); ok {
 		s.row.i, s.row.off = rp.rowPlace()
 		s.row.ok = true
+		s.row.key, s.row.hasKey = nil, false
+		if kp, isKeyed := rp.(rowKeyPlacer); isKeyed {
+			s.row.key, s.row.hasKey = kp.rowPlaceKey()
+		}
 	} else {
 		s.row = rowPlace{}
 	}
