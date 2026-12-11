@@ -308,3 +308,26 @@ func TestLayerKeepsItsCanvasAsItResizes(t *testing.T) {
 		t.Errorf("shrunk to 100: canvas still %d wide", img.W)
 	}
 }
+
+// Cache(false) stops keeping the element painted as it is: the layer
+// is let go and the element paints as it is again.
+func TestCacheOffReturnsToPainting(t *testing.T) {
+	on := NewSignal(true)
+	var card Element
+	tt := NewTester(func() {
+		Column().Children(func() {
+			card = Box().Style(style.Width(60), style.Height(30), style.Background(style.RGB(30, 60, 200)))
+			card.Cache()
+			Effect(func() { card.Cache(on.Get()) })
+		})
+	}, 200, 100)
+	tt.Frame()
+	if l := layerOf(tt, card); l == nil || !l.cache {
+		t.Fatalf("layer %+v, want one kept", l)
+	}
+	on.Set(false)
+	tt.Frame()
+	if l := layerOf(tt, card); l == nil || l.cache {
+		t.Fatalf("layer %+v after Cache(false), want one not kept", l)
+	}
+}

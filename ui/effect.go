@@ -395,10 +395,11 @@ func (el Element) Effect(fx ElementEffect) Element {
 // grayscale where no opaque background is under it, web views inside it
 // do not show, and a subtree larger than 8192 pixels across paints as it
 // is. Hit testing, focus and accessibility do not change: only what shows.
-func (el Element) Cache() Element {
+// Cache(on) stops keeping it painted as it is when on is false.
+func (el Element) Cache(on ...bool) Element {
 	if id := el.node(); id != 0 {
 		e := el.c.e
-		e.layer(id).cache = true
+		e.layer(id).cache = len(on) == 0 || on[0]
 		e.mark(id, dirtyPaint)
 	}
 	return el
