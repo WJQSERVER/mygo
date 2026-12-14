@@ -114,6 +114,44 @@ func TestComboboxBaseChoiceContinues(t *testing.T) {
 	}
 }
 
+// HighlightFirst(false) leaves typing unhighlighted: Enter submits
+// what was typed through the input, and only an arrow's move or a
+// click chooses an option.
+func TestComboboxBaseNoHighlightFirst(t *testing.T) {
+	text := NewSignal("")
+	var chosen []string
+	var cb *ComboboxParts
+	tt := NewTester(func() {
+		Column().Style(style.Padding(20), style.Align(style.Start)).Children(func() {
+			cb = ComboboxBase(text).HighlightFirst(false)
+			cb.Input.Label("Query").Style(style.Width(220))
+			cb.Popup(func(panel Element) {
+				panel.Label("Suggestions")
+				For(func() []string { return matching([]string{"status:200"}, cb.Filter()) },
+					func(s string) string { return s }, func(o string) {
+						cb.Item(o).Label(o).OnClick(func() { chosen = append(chosen, o) }).Children(func() { Text(o) })
+					})
+			})
+		})
+	}, 400, 400)
+	tt.Focus("Query")
+	tt.Type("sta")
+	if !tt.HasText("status:200") {
+		t.Fatalf("typing sta shows %q", tt.Texts())
+	}
+	if v, ok := cb.Highlighted(); ok {
+		t.Fatalf("typing highlighted %q without an arrow", v)
+	}
+	tt.Key(0, KeyEnter)
+	if text.Peek() != "sta" || len(chosen) != 0 {
+		t.Fatalf("Enter chose %q as %v, want the typed text unchosen", text.Peek(), chosen)
+	}
+	tt.Key(0, KeyDown)
+	if v, ok := cb.Highlighted(); !ok || v != "status:200" {
+		t.Fatalf("Down highlighted %q, %v", v, ok)
+	}
+}
+
 // TestComboboxBaseClosedArrowsToTheApp: while the options are closed,
 // the input's OnTextKey hears Up and Down first, as a search field's
 // history; those it leaves show the options, as without it, and while

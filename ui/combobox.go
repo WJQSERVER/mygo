@@ -84,6 +84,19 @@ func ComboboxBase(text *Signal[string]) *ComboboxParts {
 	return cb
 }
 
+// HighlightFirst sets whether typing highlights the first option
+// for Enter to choose, as ComboboxBase does by default. A field
+// whose Enter submits what was typed, and whose Up and Down alone
+// choose, turns it off.
+func (cb *ComboboxParts) HighlightFirst(on bool) *ComboboxParts {
+	cb.first = on
+	if !on {
+		cb.start = 0
+		cb.hi.Set(0)
+	}
+	return cb
+}
+
 // newCombobox makes a combobox of the input in, which edits text.
 func newCombobox(c *Context, text *Signal[string], in *TextInputElement) *ComboboxParts {
 	e := c.e
