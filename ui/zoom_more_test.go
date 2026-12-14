@@ -41,7 +41,7 @@ func TestChartZoomsAndPans(t *testing.T) {
 	}, 200, 200)
 
 	tt.Wheel(Point{50, 130}, 0, -40, false, 0)
-	tt.Advance(wheelDuration)
+	tt.Advance(WheelGlide150.duration())
 	if scale != 1.25 || page.Y() != 0 {
 		t.Errorf("a notch up zoomed to %v and scrolled the page to %v, want 1.25 and 0", scale, page.Y())
 	}

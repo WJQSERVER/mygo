@@ -342,6 +342,8 @@ type engine struct {
 	hasExit bool
 	// wheels are the notches of a mouse wheel on their way (wheel.go).
 	wheels []wheelGlide
+	// wheelMode is how a notch travels (WheelMode, wheel.go).
+	wheelMode WheelMode
 	// ahead says the frame asked for the next already (frameAhead).
 	ahead bool
 	// rtl lays the window out right to left; dirs counts the elements

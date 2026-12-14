@@ -1537,9 +1537,10 @@ func (e *engine) scroll(p Point, dx, dy float32, precise bool) (took, sideways b
 				// To the next place it rests at.
 				return true, dx != 0
 			}
-			if !precise && !e.reduceMotion {
+			if !precise && !e.reduceMotion && e.wheelMode != WheelLinear {
 				// A wheel's notches glide, as browsers scroll them; a
-				// touchpad's small moves already follow the fingers.
+				// touchpad's small moves already follow the fingers,
+				// as do a window's notches set to take them at once.
 				e.wheelScroll(id, dx, dy)
 				return true, dx != 0
 			}

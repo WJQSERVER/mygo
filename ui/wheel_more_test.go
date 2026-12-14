@@ -202,7 +202,7 @@ func TestWheelReverseAtEnd(t *testing.T) {
 	for range 10 {
 		wheelNotch(tt, p, 100)
 	}
-	tt.Advance(wheelDuration / 10)
+	tt.Advance(WheelGlide150.duration() / 10)
 	if s.Y() <= 0 || s.Y() >= 800 {
 		t.Fatalf("setup: gliding at %v, want between 0 and 800", s.Y())
 	}

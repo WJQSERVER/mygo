@@ -2,10 +2,37 @@ package ui
 
 import "time"
 
-// wheelDuration is how long a notch of a mouse wheel scrolls: along a
-// short ease out, as browsers scroll them, rather than the whole notch at
-// once.
-const wheelDuration = 150 * time.Millisecond
+// WheelMode is how a notch of the mouse wheel travels through a
+// scroll container, set with Context.SetWheelMode.
+type WheelMode uint8
+
+const (
+	// WheelGlide150 eases a notch out over 150ms, as browsers do.
+	WheelGlide150 WheelMode = iota
+	// WheelGlide60 eases a notch out over 60ms: quicker to land,
+	// for a wheel turned fast in succession.
+	WheelGlide60
+	// WheelLinear takes a notch at once, in the frame it came:
+	// as a touchpad's precise moves already do.
+	WheelLinear
+)
+
+// wheelDuration is how long a notch of a mouse wheel scrolls in
+// glide modes: along a short ease out, rather than the whole notch
+// at once.
+func (m WheelMode) duration() time.Duration {
+	if m == WheelGlide60 {
+		return 60 * time.Millisecond
+	}
+	return 150 * time.Millisecond
+}
+
+// SetWheelMode sets how the window's wheel notches travel:
+// WheelGlide150 (the default), WheelGlide60, or WheelLinear at
+// once. A notch on its way takes the new way from its next frame.
+func (c *Context) SetWheelMode(m WheelMode) {
+	c.e.wheelMode = m
+}
 
 // wheelGlide is the notches of a wheel on their way through a scroll
 // container: it scrolls dx, dy in all from start, along an ease out, to
@@ -77,9 +104,11 @@ func (e *engine) glideWheels(now time.Time) {
 			continue
 		}
 		f := float32(1)
-		if el := now.Sub(g.start); el < wheelDuration {
-			f = float32(el) / float32(wheelDuration)
-			f = 1 - (1-f)*(1-f)*(1-f)
+		if e.wheelMode != WheelLinear {
+			if d := e.wheelMode.duration(); now.Sub(g.start) < d {
+				f = float32(now.Sub(g.start)) / float32(d)
+				f = 1 - (1-f)*(1-f)*(1-f)
+			}
 		}
 		sx := e.x(g.id)
 		x0, y0 := sx.scrollX, sx.scrollY
