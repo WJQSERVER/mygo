@@ -225,7 +225,7 @@ func (d *wasapiDevice) open(ahead time.Duration, askRate int, want string) error
 		return err
 	}
 	d.mix = mixFormat(d.client)
-	rate := askRate
+	rate := sharedRate(askRate)
 	f := waveFormatExtensible{
 		formatTag:      waveFormatExtensibleTag,
 		channels:       channels,
@@ -258,6 +258,12 @@ func (d *wasapiDevice) open(ahead time.Duration, askRate int, want string) error
 	d.rate, d.writeFrames = sampleRate, max(2, sampleRate/100)
 	return d.start()
 }
+
+// sharedRate is the rate a shared stream opens at, whatever rate
+// was asked for: shared mixes at sampleRate and the system
+// resamples from there, so opening at a voice's rate while still
+// feeding it at sampleRate would play slower by their ratio.
+func sharedRate(askRate int) int { return sampleRate }
 
 // activate activates an audio client of dev.
 func (d *wasapiDevice) activate(dev uintptr) error {
