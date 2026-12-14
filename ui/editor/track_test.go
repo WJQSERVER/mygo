@@ -2,6 +2,7 @@ package editor
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/egoist/mygo/style"
@@ -43,5 +44,179 @@ func TestBindingsFollowTheEditor(t *testing.T) {
 	tt.Key(0, ui.KeyDown)
 	if !tt.HasText("Ln 2, Col 4 +1 -1 modified true") {
 		t.Fatalf("after moving down, the status shows %q", tt.Texts())
+	}
+}
+
+// A binding reading the State after the app set its text is not
+// reported as writing a signal.
+func TestBindingsAfterTheAppEdits(t *testing.T) {
+	st := &State{Buffer: NewBuffer("one\ntwo\n")}
+	d := &DiffState{Old: NewBuffer("one\ntwo\n"), New: st.Buffer}
+	tt := ui.NewTester(func() {
+		ui.Column().Style(fillStyle).Children(func() {
+			View(st).Style(style.Width(style.Fill), style.Grow(1))
+			ui.Text(func() string {
+				added, deleted := d.Stats()
+				return fmt.Sprintf("v%d +%d -%d", st.Version(), added, deleted)
+			})
+		})
+	}, 500, 300)
+	before := st.Buffer.Version()
+	st.Buffer.Set("one\ntwo\nthree\n")
+	tt.Frame()
+	if want := fmt.Sprintf("v%d +1 -0", st.Buffer.Version()); st.Buffer.Version() == before || !tt.HasText(want) {
+		t.Fatalf("after the app's edit, the status shows %q, want %q", tt.Texts(), want)
+	}
+	if w := tt.OwnedWrites(); len(w) > 0 {
+		t.Fatalf("the editor's own writes are reported: %v", w)
+	}
+}
+
+// A binding reading Composing and MarkedRange follows a composition as it
+// starts, changes and ends: a live preview keeping its markers meanwhile.
+func TestBindingsFollowComposition(t *testing.T) {
+	st := &State{Buffer: NewBuffer("ab")}
+	tt := ui.NewTester(func() {
+		ui.Column().Style(fillStyle).Children(func() {
+			View(st).Style(style.Width(style.Fill), style.Grow(1))
+			ui.Text(func() string {
+				a, z, ok := st.MarkedRange()
+				return fmt.Sprintf("composing %v %d-%d %v", st.Composing(), a, z, ok)
+			})
+		})
+	}, 500, 300)
+	tt.ClickAt(ui.Point{X: 200, Y: 5})
+	if !tt.HasText("composing false 0-0 false") {
+		t.Fatalf("before composing, the status shows %q", tt.Texts())
+	}
+	tt.Compose("ni", 2)
+	if !tt.HasText("composing true 2-4 true") {
+		t.Fatalf("composing, the status shows %q", tt.Texts())
+	}
+	tt.Compose("你", 1)
+	if !tt.HasText("composing true 2-5 true") {
+		t.Fatalf("after the composition changed, the status shows %q", tt.Texts())
+	}
+	tt.Type("你")
+	if !tt.HasText("composing false 0-0 false") {
+		t.Fatalf("after committing, the status shows %q", tt.Texts())
+	}
+	tt.Compose("x", 1)
+	tt.Compose("", 0)
+	if !tt.HasText("composing false 0-0 false") {
+		t.Fatalf("after cancelling, the status shows %q", tt.Texts())
+	}
+}
+
+// Bindings reading ScrollY, ScrollX, MaxScrollX and VisibleLines follow
+// wheel scrolling, programmatic scrolling and viewport resizes, while
+// bindings that only read text or selections do not re-run on pure scroll.
+func TestBindingsFollowScrollAndViewport(t *testing.T) {
+	var b strings.Builder
+	longTail := strings.Repeat("abcdefghij", 12)
+	for i := range 80 {
+		fmt.Fprintf(&b, "line %02d %s\n", i, longTail)
+	}
+	st := &State{Buffer: NewBuffer(b.String()), SoftWrap: false}
+	editRuns := 0
+	scrollRuns := 0
+	tt := ui.NewTester(func() {
+		ui.Column().Style(fillStyle).Children(func() {
+			View(st).Style(style.Width(style.Fill), style.Grow(1))
+			ui.Text(func() string {
+				editRuns++
+				p := st.CursorPos()
+				return fmt.Sprintf("edit v%d Ln %d", st.Version(), p.Line+1)
+			})
+			ui.Text(func() string {
+				scrollRuns++
+				first, last := st.VisibleLines()
+				return fmt.Sprintf("scroll y=%.0f x=%.0f maxX=%.0f vis=%d..%d",
+					st.ScrollY(), st.ScrollX(), st.MaxScrollX(), first, last)
+			})
+		})
+	}, 400, 200)
+	tt.Frame()
+
+	first0, last0 := st.VisibleLines()
+	maxX0 := st.MaxScrollX()
+	if last0 <= first0 || maxX0 <= 0 {
+		t.Fatalf("expected scrollable viewport, vis=%d..%d maxX=%.1f", first0, last0, maxX0)
+	}
+	if want := fmt.Sprintf("scroll y=0 x=0 maxX=%.0f vis=%d..%d", maxX0, first0, last0); !tt.HasText(want) {
+		t.Fatalf("initial viewport status shows %q, want %q", tt.Texts(), want)
+	}
+
+	editBefore := editRuns
+	// Vertical wheel scroll updates ScrollY and VisibleLines without
+	// re-running the text/caret binding.
+	tt.Scroll(ui.Point{X: 100, Y: 60}, 0, 120)
+	tt.Frame()
+	y1 := st.ScrollY()
+	first1, last1 := st.VisibleLines()
+	if y1 <= 0 || first1 <= first0 {
+		t.Fatalf("vertical wheel scroll did not advance viewport: y=%.1f vis=%d..%d (was %d..%d)", y1, first1, last1, first0, last0)
+	}
+	if want := fmt.Sprintf("scroll y=%.0f x=0 maxX=%.0f vis=%d..%d", y1, st.MaxScrollX(), first1, last1); !tt.HasText(want) {
+		t.Fatalf("after vertical wheel scroll, status shows %q, want %q", tt.Texts(), want)
+	}
+	if editRuns != editBefore {
+		t.Fatalf("vertical scroll re-ran text/caret binding %d times", editRuns-editBefore)
+	}
+
+	// Horizontal wheel scroll updates ScrollX without re-running the
+	// text/caret binding.
+	tt.Scroll(ui.Point{X: 100, Y: 60}, 80, 0)
+	tt.Frame()
+	x1 := st.ScrollX()
+	if x1 <= 0 {
+		t.Fatalf("horizontal wheel scroll did not advance ScrollX: %.1f", x1)
+	}
+	if want := fmt.Sprintf("scroll y=%.0f x=%.0f maxX=%.0f vis=%d..%d", st.ScrollY(), x1, st.MaxScrollX(), first1, last1); !tt.HasText(want) {
+		t.Fatalf("after horizontal wheel scroll, status shows %q, want %q", tt.Texts(), want)
+	}
+	if editRuns != editBefore {
+		t.Fatalf("horizontal scroll re-ran text/caret binding %d times", editRuns-editBefore)
+	}
+
+	// Programmatic ScrollTo, SetScrollY and SetScrollX update the binding.
+	st.ScrollTo(30)
+	tt.Frame()
+	first2, last2 := st.VisibleLines()
+	if first2 < 25 {
+		t.Fatalf("ScrollTo(30) landed at vis=%d..%d", first2, last2)
+	}
+	if want := fmt.Sprintf("scroll y=%.0f x=%.0f maxX=%.0f vis=%d..%d", st.ScrollY(), st.ScrollX(), st.MaxScrollX(), first2, last2); !tt.HasText(want) {
+		t.Fatalf("after ScrollTo(30), status shows %q, want %q", tt.Texts(), want)
+	}
+
+	st.SetScrollY(0)
+	st.SetScrollX(0)
+	tt.Frame()
+	first3, last3 := st.VisibleLines()
+	if want := fmt.Sprintf("scroll y=0 x=0 maxX=%.0f vis=%d..%d", st.MaxScrollX(), first3, last3); !tt.HasText(want) {
+		t.Fatalf("after SetScrollY(0)/SetScrollX(0), status shows %q, want %q", tt.Texts(), want)
+	}
+
+	// Resizing the viewport updates VisibleLines and MaxScrollX.
+	tt.Resize(520, 320)
+	tt.Frame()
+	first4, last4 := st.VisibleLines()
+	if last4 <= last3 {
+		t.Fatalf("taller viewport did not show more lines: %d..%d vs %d..%d", first4, last4, first3, last3)
+	}
+	if want := fmt.Sprintf("scroll y=0 x=0 maxX=%.0f vis=%d..%d", st.MaxScrollX(), first4, last4); !tt.HasText(want) {
+		t.Fatalf("after Resize, status shows %q, want %q", tt.Texts(), want)
+	}
+
+	// Caret blinking does not re-run the scroll binding.
+	scrollBefore := scrollRuns
+	tt.Advance(2 * blinkInterval)
+	if scrollRuns != scrollBefore {
+		t.Fatalf("caret blinking re-ran scroll binding %d times", scrollRuns-scrollBefore)
+	}
+
+	if w := tt.OwnedWrites(); len(w) > 0 {
+		t.Fatalf("scroll tracking reported owned writes: %v", w)
 	}
 }

@@ -44,7 +44,7 @@ func main() {
 - Unicode：宽字符、emoji 和字形簇占用其宽度对应的单元格，如同在 Ghostty 中，系统字体会补上终端字体缺少的内容；
 - 框线字符、方块和 Powerline 的分隔符由终端绘制而非取自字体，使全屏程序的线条能够相接；
 - 在终端调整大小时会重排的回滚缓冲区，以及全屏程序的备用屏幕；
-- 按程序要求的键盘：传统序列、xterm 的 modifyOtherKeys 或 Kitty 键盘协议，以及输入法（在光标处组合）。在传统序列中，Ctrl+I、Ctrl+M 和 Ctrl+[ 发送 Tab、Enter 和 Esc，如同 xterm，而 Ghostty 发送 fixterms 的 CSI u，shell 不会读取它；
+- 按程序要求的键盘：传统序列、xterm 的 modifyOtherKeys 或 Kitty 键盘协议，以及输入法（在光标处组合）。在传统序列中，Ctrl+I、Ctrl+M 和 Ctrl+[ 发送 Tab、Enter 和 Esc，如同 xterm，而 Ghostty 发送 fixterms 的 CSI u，shell 不会读取它。在 Windows 上，一旦 ConPTY 请求 win32-input-mode（模式 9001），按键就以控制台的输入记录发送，如同 Windows Terminal，因此 Shift+Enter 保留其 Shift；
 - 鼠标报告、焦点报告、括号粘贴、同步输出、超链接（OSC 8）、标题（OSC 0 和 2）、工作目录（OSC 7）、在应用允许时复制到剪贴板和读取剪贴板（OSC 52、OSC 5522；见 `ClipboardRead`），以及 Kitty 剪贴板协议的粘贴事件（OSC 5522，模式 5522），后者让程序接收粘贴的图像。
 
 ## 使用
@@ -97,6 +97,7 @@ term, err := terminal.New(terminal.Options{
 - `CopyOnSelect: terminal.CopyOnSelectClipboard` 在指针结束选择时以及全选形成选择时，把选择内容复制到剪贴板，如同 Ghostty 的 `copy-on-select = clipboard`。Ghostty 的 `primary`（Linux 的选择剪贴板）在这里没有提供，因为原生 UI 没有这种剪贴板。`SetCopyOnSelect` 在运行中的终端里更改它。
 - `Keybinds` 在默认值之上把按键绑定到动作（见[按键](#按键)）。
 - `RightClick` 是次要点击所做的事，如同 Ghostty 的 `right-click-action`：默认是上下文菜单，`RightClickPaste`、`RightClickCopy`、`RightClickCopyOrPaste`（复制选择，没有选择时粘贴，如同 Windows Terminal）或 `RightClickIgnore`。复制后会取消选择。接收鼠标的程序仍会收到点击，除非按住 Shift。
+- `MiddleClickPaste` 在按下中键时粘贴系统剪贴板，并取消选择。它和粘贴快捷键走同一路径，先调用 `OnPaste`，并在程序请求时使用 bracketed paste。启用鼠标报告的程序会收到中键点击，按住 Shift 时则由终端粘贴。即使先松开 Shift，这次粘贴的中键释放事件也由终端处理。
 - `NoClipboardWrite` 阻止程序写入剪贴板（OSC 52 和 OSC 5522），如同 Ghostty 的 `clipboard-write = deny`；读取由 `ClipboardRead` 管理，而粘贴时向程序提供的内容仍会得到回应。
 - `ClipboardRead` 决定如何处理程序的剪贴板读取请求（OSC 52 的“?”，以及 Kitty 剪贴板协议的 OSC 5522）：默认为 `ClipboardDeny`，对应 Ghostty 的 `clipboard-read = deny`（Ghostty 默认询问，但询问需要有视图显示终端）；`ClipboardAllow` 用剪贴板内容响应，`ClipboardAsk` 则先询问应用。视图刷新时，会在主线程上读取剪贴板并写入响应，终端自带的提示框也在这时显示：没有视图显示的终端会等待，已关闭的终端则不会再响应读取请求。
 - `OnClipboardRequest` 在程序读取剪贴板之前询问应用，当 `ClipboardRead` 为 `ClipboardAsk` 时。它在主线程上运行，参数是一个 `ClipboardRequest`：程序请求的 MIME 类型（`Mimes`）、它请求的是否为可用的类型（`List`，即 Kitty 协议的目标列表，这种请求无需询问就会得到回答）、它想要的选择（`Primary`）以及剪贴板中的文本内容（`Text`），用于向用户提问。`Allow` 和 `Deny` 用来回答请求，可以在钩子中调用，也可以稍后从任何 goroutine 调用，先调用的那个生效；钩子没有回答的请求会继续等待。没有钩子时，终端会在视图中绘制自己的提示框，一次处理一个读取，带一行程序将读取内容的预览，以及 Allow 和 Deny 按钮（Enter 允许，Escape 拒绝）：
@@ -128,6 +129,7 @@ term, err := terminal.New(terminal.Options{
 - `OnClear` 在终端执行用户的清除操作前于主线程上调用：绑定到 `ActionClearScreen` 的按键和上下文菜单中的清除操作都会传入 `ClearScreen`。返回值表示是否接管操作；若接管，本地终端便不执行清除。显示服务器终端的窗口可接管操作，交由服务器端清除（见[在别处显示服务器的终端](#在别处显示服务器的终端)）。在全屏程序的屏幕上不会调用此回调。
 - `OnTitle`、`OnExit`、`OnBell` 和 `OnNotify` 在程序设置标题、结束、响铃或请求桌面通知时，于终端的 goroutine 上运行。它们可能在显示终端的窗口存在之前运行，而窗口由 `NewWindow` 在 `New` 之后创建：使用窗口的回调会等待它，如同终端示例所做（在 `win` 之前 `<-ready`，`NewWindow` 设置 `win` 后 `close(ready)`）。`Done` 在程序退出后关闭，`ExitCode` 返回其代码（无法启动的程序为 -1）；终端随后显示“[Process exited]”（使用 `Conn` 时为“[Disconnected]”）。
 - `NoExitMessage` 不写这一行，适用于自己提示程序已结束或直接关闭视图的应用：`OnExit`、`Done` 和 `ExitCode` 不受影响。
+- `OnResize(cols, rows)` 报告网格列数或行数的每次变化。用 `Size()` 读取初始尺寸（80×24）。只有首个视图能容纳的行列数与当前网格不同时，才会报告变化。仅改变单元格的像素尺寸不会触发回调。使用 `ResizeByConn` 时，视图的请求也不会触发回调，直到应用用 `Resize` 或 `ResizePixels` 设置新尺寸。视图调整尺寸时，回调在主线程上同步执行，调用这两个方法时则在调用方同步执行。回调应尽快返回。它可以调用终端的方法，包括 `Close`。回调可能嵌套、并发执行或乱序到达，因此 `Size()` 的返回值可能已与参数不同。`Close` 不会等待先前尺寸变化触发的回调。
 - `OpenLink` 在主线程上接收 Command+click 打开的链接；有了它，也能接收作为文本打印的文件路径（`/abs/path`、`~/notes.md`、`./a.go`、`src/app.go:12:3`、`main.go:250`、`app.ts(12,3)`、从盘符开始的 `D:\dev\main.go` 与 `C:/Users/me/a.png`、`app.go#L12C3`、带空格且用引号括起的路径、中文行文中两侧没有空格的路径），无论文件中的位置原本怎样打印，都会以 `path:line:col` 给出，并去掉引号；相对路径相对于程序的 `Dir`。它报告是否打开了链接；它留下的超链接或 URL 会用系统打开，如同没有 `OpenLink` 时每个链接都会那样。应用可以用这种方式在自己的预览中打开远程 shell 的路径，而不是让系统在本地打开它们。
 - `OnPaste` 在按键、粘贴菜单项或次要点击触发剪贴板粘贴时于主线程上调用，参数为包含剪贴板所有格式的 `transfer.Data`。返回 true 表示接管操作，终端不再自行粘贴。驱动远程 shell 的应用可借此上传剪贴板中的文件（`d.Files()`）或图像（`d.Read(transfer.PNG)`），改用 `Paste` 粘贴远程路径：
 

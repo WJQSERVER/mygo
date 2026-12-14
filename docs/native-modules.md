@@ -1076,6 +1076,12 @@ keeps Swift 6's strict checks of concurrency out of the way of
 implementations, whose classes Go calls from its own threads. Dynamic frameworks the package brings,
 such as an XCFramework's, go into the app's `Contents/Frameworks` with it,
 and `mygo build` signs them all with the app's identity.
+Resource bundles, which SwiftPM makes of the resources of the package's
+targets and of the packages it uses (`<package>_<target>.bundle`), go into
+the app's `Contents/Resources`, beside `Contents/Frameworks`, where
+`Bundle.module` finds them, as do libraries that look beside their binary,
+such as MLX for its Metal shaders (`mlx-swift_Cmlx.bundle`). Under `go test`
+and `go run` they go in `.mygo/native/Resources`, beside the builds.
 
 `rust/Cargo.toml` is the crate's, whose `[dependencies]` take crates as
 any crate's do; keep its `crate-type = ["cdylib"]`. `zig/build.zig` builds
@@ -1129,6 +1135,22 @@ frameworks it brings, before it signs and notarizes the app
 each architecture, among the app's resources. cargo and Zig keep their
 files in `.mygo/native` of the Go module, not in the module's directories:
 keep `.mygo/` in your `.gitignore`, as the projects `mygo init` makes do.
+
+The CLI keeps what it builds in the user's cache (`mygo/native-builds`
+under `~/Library/Caches` on macOS, `$XDG_CACHE_HOME` or `~/.cache` on
+Linux, `%LocalAppData%` on Windows), under the hash of what it was built
+from: the module's sources (with `Package.resolved`, `Cargo.lock` or
+`build.zig.zon`), those of the modules it uses and of the packages it uses
+by path, the platform, debug or release, and the version of the compiler
+and SDK. A later run, or another checkout of the same sources such as a git
+worktree, takes the build from there instead of running `swift build`,
+cargo or `zig build`, and says `cached`. Commit the lock files, so that
+checkouts that resolve their dependencies anew build the same. The cache
+keeps the three builds of each module and platform used last, and none
+unused for 30 days; `MYGO_NATIVE_CACHE=off` turns it off, and
+`MYGO_NATIVE_CACHE=<directory>` puts it elsewhere, as a CI cache. While a
+module builds, its step shows what the compiler is doing, as `[87/100]
+Compiling Language`.
 
 `go test` and `go run` run the implementation of the platform they run on
 once `mygo dev`, or `mygo native build -target host`, has built it;
@@ -1281,8 +1303,8 @@ Callbacks print their calls.
 
 Every command of `mygo native` is in [the CLI's reference](cli.md#mygo-native).
 The `AGENTS.md` that `mygo native new` writes into the module says this, and
-`mygo install-skills` installs a skill that teaches agents to write native
-modules.
+`mygo skills get native-modules` prints a guide that teaches agents to
+write native modules.
 
 ## Use it from web pages
 

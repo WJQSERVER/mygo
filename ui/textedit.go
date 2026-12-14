@@ -26,12 +26,19 @@ import (
 // top (top, topOff) as the heights above it are measured. Paragraphs far
 // from the view give their layouts up (maxLaid), keeping their heights.
 type textEdit struct {
-	e  *engine
-	id nodeID
+	e   *engine
+	id  nodeID
+	gen uint32
 	// value is the app's text, or buf its buffer: one of them.
 	value *Signal[string]
 	buf   *TextBuffer
 	multi bool
+	// baseline is the first baseline of a TextInput as a layout last read
+	// it (firstBaseline), and baselineRead says one did: where its text
+	// moves it, as a fallback font's taller ascent does, the input lays out
+	// again, and what lines up with it follows.
+	baseline     float32
+	baselineRead bool
 	// lines bound a text area's height in lines, from lines[0] up to
 	// lines[1], unless lines[1] is 0 (TextAreaElement.Lines).
 	lines [2]int
@@ -102,6 +109,11 @@ type textEdit struct {
 	topOff       float32
 	viewW, viewH float32
 	reveal       bool
+	// scrollToX and scrollToY are where ScrollTo scrolls a text area's
+	// text, while scrollPending: the next paint goes there, its width
+	// and view known then.
+	scrollToX, scrollToY float32
+	scrollPending        bool
 
 	// unit is what the press selects by (1 runes, 2 words, 3
 	// paragraphs with their newlines), and from and to what it selected
@@ -111,8 +123,12 @@ type textEdit struct {
 
 	hist        textHistory
 	placeholder string
-	submit      func()
-	readOnly    bool
+	// lineMeasured is the height of a single line, as measureContent
+	// last found it: a change of the value that changes it lays the input
+	// out again.
+	lineMeasured float32
+	submit       func()
+	readOnly     bool
 	// maxLen is the most UTF-16 units the user may make the text
 	// (MaxLength), none when <= 0; onPaste sees a paste first (OnPaste).
 	maxLen  int
@@ -180,7 +196,8 @@ const maxLaid = 512
 
 // newTextEdit returns the editor of the element id, editing value or buf.
 func newTextEdit(e *engine, id nodeID, value *Signal[string], buf *TextBuffer, multi bool) *textEdit {
-	ed := &textEdit{e: e, id: id, value: value, buf: buf, multi: multi, width: -1}
+	ed := &textEdit{e: e, id: id, gen: e.n(id).gen, value: value, buf: buf, multi: multi, width: -1}
+	middlePaste = (*engine).pastePrimary
 	if buf != nil {
 		snap := buf.Snapshot()
 		ed.load(rope.TextOf(snap.root))
@@ -196,7 +213,7 @@ func newTextEdit(e *engine, id nodeID, value *Signal[string], buf *TextBuffer, m
 	x.onScroll = ed.scrollBy
 	e.n(id).flags |= flagTextInput | flagFocusable | flagClickable
 	x.onKey = ed.key
-	x.onPointer = ed.pointer
+	x.onPointer, x.fingerPans = ed.pointer, false
 	x.draw = ed.draw
 	// Tab into a field selects its text, as the platforms' fields do: the
 	// keys typed then replace it.
@@ -580,7 +597,11 @@ func (ed *textEdit) measureContent(maxW, maxH float32) (float32, float32) {
 	// place.
 	_, _, lh := ed.e.text.Metrics(ts)
 	if !ed.multi {
-		return 0, lh
+		// Its line, and its value's and its placeholder's, which fall
+		// back to fonts whose lines may be taller, as Noto Nastaliq
+		// Urdu's beside a Latin font's: they show whole (#2016).
+		ed.lineMeasured = ed.lineHeight(lh)
+		return 0, ed.lineMeasured
 	}
 	if maxW < inf {
 		// The width its lines wrap at, which its first baseline reads.
@@ -617,6 +638,17 @@ func (ed *textEdit) measureContent(maxW, maxH float32) (float32, float32) {
 	return 0, h
 }
 
+// lineHeight returns the height of a single-line input's line, at least
+// lh, its font's.
+func (ed *textEdit) lineHeight(lh float32) float32 {
+	ed.setWidth(inf)
+	h := max(lh, ed.layoutOf(0).Height)
+	if ed.placeholder != "" {
+		h = max(h, ed.e.text.Layout(ed.params(ed.placeholder)).Height)
+	}
+	return h
+}
+
 // firstBaseline returns how far below the top of the input its first
 // line's baseline is, as it draws it: inside its padding, a single line
 // centered in a taller input. A row aligned by its baselines lines it up
@@ -632,13 +664,15 @@ func (ed *textEdit) firstBaseline() (float32, bool) {
 	}
 	l := ed.layoutOf(0)
 	if len(l.Lines) == 0 {
+		ed.baseline, ed.baselineRead = 0, true
 		return 0, false
 	}
 	y := t
 	if !ed.multi {
 		y += max((ed.e.n(ed.id).h-t-b-l.Height)/2, 0)
 	}
-	return y + l.Lines[0].Baseline, true
+	ed.baseline, ed.baselineRead = y+l.Lines[0].Baseline, true
+	return ed.baseline, true
 }
 
 // caretRoom returns the width paragraphs wrap at in a box w wide: the
@@ -895,29 +929,59 @@ func (ed *textEdit) sel() (int, int) {
 	return min(ed.caret, ed.anchor), max(ed.caret, ed.anchor)
 }
 
-// changed repaints the input, lays it out again when it is a text area,
-// and tells the input method, once the frame is made.
+// changed repaints the input, lays it out again when it is a text area
+// or when the first baseline a layout lined up with moved, and tells the
+// input method, once the frame is made.
 func (ed *textEdit) changed() {
+	ed.change()
+	ed.revealAround()
+}
+
+// change is changed without showing the caret around the input.
+func (ed *textEdit) change() {
 	ed.reveal = true
 	bits := dirtyPaint | dirtyAccess
 	if ed.multi {
 		bits |= dirtyLayout
+	} else if was := ed.baseline; ed.baselineRead {
+		if b, _ := ed.firstBaseline(); b != was {
+			bits |= dirtyLayout
+		}
+	}
+	if !ed.multi && ed.lineMeasured > 0 && bits&dirtyLayout == 0 {
+		_, _, lh := ed.e.text.Metrics(ed.e.textStyleOf(ed.id).ts)
+		if ed.lineHeight(lh) != ed.lineMeasured {
+			bits |= dirtyLayout
+		}
 	}
 	ed.e.mark(ed.id, bits)
 	ed.blink()
+}
+
+// revealAround has a text area as high as its text (Lines) show its caret
+// through the scroll containers around it once the frame is laid out, as
+// it shows it within itself: it scrolls only while its text passes its
+// max lines.
+func (ed *textEdit) revealAround() {
+	if ed.multi && ed.lines[1] > 0 && ed.e.focused == ed.id {
+		ed.e.revealFocus = true
+	}
 }
 
 // appChanged repaints the input after the app set its text, and lays it
 // out again: the view stays where it is, as a log the app appends to
 // stays where the wheel put it, rather than going to the caret.
 func (ed *textEdit) appChanged() {
-	ed.changed()
+	ed.change()
 	ed.reveal = false
 }
 
 // moved repaints the input after the caret moved.
 func (ed *textEdit) moved() {
+	// The caret takes over from a ScrollTo on its way.
+	ed.e.stopScroll(ed.id)
 	ed.reveal = true
+	ed.revealAround()
 	ed.hist.last = editOther
 	ed.e.mark(ed.id, dirtyPaint|dirtyAccess)
 	ed.blink()
@@ -941,4 +1005,38 @@ func (ed *textEdit) clean(s string) string {
 		s = strings.ReplaceAll(s, "\n", " ")
 	}
 	return s
+}
+
+// alive reports whether the field is still there: its node not removed,
+// its id not another's.
+func (ed *textEdit) alive() bool {
+	if int(ed.id) >= len(ed.e.nodes) {
+		return false
+	}
+	n := ed.e.n(ed.id)
+	return n.gen == ed.gen && n.flags&flagRemoved == 0
+}
+
+// ownScroll returns where a text area's text is scrolled to, or where a
+// ScrollTo the next paint makes takes it: Element.ScrollTo's offset.
+func (ed *textEdit) ownScroll() (x, y float32) {
+	if ed.scrollPending {
+		return ed.scrollToX, ed.scrollToY
+	}
+	return ed.scrollX, ed.scrollY
+}
+
+// ownScrollTo scrolls a text area's text to (x, y), at the next paint,
+// as Element.ScrollTo does, without moving the caret or the selection:
+// a NoWrap area's sideways too. A single-line input does not scroll.
+func (ed *textEdit) ownScrollTo(x, y float32) {
+	if !ed.multi || !ed.alive() {
+		return
+	}
+	if x != x || y != y {
+		panic("ui: ScrollTo to NaN")
+	}
+	ed.scrollToX, ed.scrollToY, ed.scrollPending = x, y, true
+	ed.reveal = false
+	ed.e.mark(ed.id, dirtyPaint|dirtyAccess)
 }

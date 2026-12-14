@@ -22,12 +22,20 @@ import (
 // styles of their attributes, as browsers, mail and word processors paste
 // it.
 func (t Text) HTML() string {
-	var b strings.Builder
-	b.WriteString(`<meta charset="utf-8">`)
-	var paras []Paragraph
+	return paragraphsHTML(t.collectParagraphs())
+}
+
+func (t Text) collectParagraphs() []Paragraph {
+	paras := make([]Paragraph, 0, t.ParagraphCount())
 	for _, p := range t.Paragraphs() {
 		paras = append(paras, p)
 	}
+	return paras
+}
+
+func paragraphsHTML(paras []Paragraph) string {
+	var b strings.Builder
+	b.WriteString(`<meta charset="utf-8">`)
 	writeBlocks(&b, paras)
 	return b.String()
 }
@@ -111,15 +119,22 @@ func writeBlocks(b *strings.Builder, paras []Paragraph) {
 			}
 			writeRuns(b, p.Runs)
 		case st.CodeBlock:
-			b.WriteString("<pre><code>")
+			b.WriteString("<pre><code")
+			if f := strings.Fields(st.CodeInfo); len(f) > 0 {
+				// As CommonMark writes a block's language.
+				b.WriteString(` class="language-` + html.EscapeString(f[0]) + `"`)
+			}
+			b.WriteString(">")
 			empty := false
-			for ; i < len(paras) && paras[i].Style.CodeBlock; i++ {
+			// One block per depth and language: a code paragraph dedented out
+			// of a list item is not a line of the block under it.
+			for ; i < len(paras) && paras[i].Style.Indent == st.Indent && sameCodeBlock(st, paras[i].Style); i++ {
 				empty = true
 				for _, r := range paras[i].Runs {
 					b.WriteString(html.EscapeString(r.Text))
 					empty = empty && r.Text == ""
 				}
-				if i+1 < len(paras) && paras[i+1].Style.CodeBlock {
+				if i+1 < len(paras) && paras[i+1].Style.Indent == st.Indent && sameCodeBlock(st, paras[i+1].Style) {
 					b.WriteByte('\n')
 				}
 			}
@@ -148,6 +163,30 @@ func writeBlocks(b *strings.Builder, paras []Paragraph) {
 		}
 	}
 	closeLists(0)
+}
+
+// preLanguage returns the language of a <pre>, as its class or its
+// code's names it: language-go, as CommonMark writes it, or lang-go.
+func preLanguage(n *xhtml.Node) string {
+	nodes := []*xhtml.Node{n}
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		if c.Type == xhtml.ElementNode {
+			if c.DataAtom == atom.Code {
+				nodes = append(nodes, c)
+			}
+			break
+		}
+	}
+	for _, n := range nodes {
+		for _, class := range strings.Fields(attr(n, "class")) {
+			for _, prefix := range []string{"language-", "lang-"} {
+				if lang, ok := strings.CutPrefix(class, prefix); ok && lang != "" {
+					return lang
+				}
+			}
+		}
+	}
+	return ""
 }
 
 // imageSide returns the width or height an img's attribute gives, or 0.
@@ -270,7 +309,15 @@ func writeRun(b *strings.Builder, r Run) {
 	for _, t := range tags {
 		b.WriteString("<" + t + ">")
 	}
-	b.WriteString(html.EscapeString(r.Text))
+	for rest := r.Text; ; {
+		part, after, more := strings.Cut(rest, string(LineSeparator))
+		b.WriteString(html.EscapeString(part))
+		if !more {
+			break
+		}
+		b.WriteString("<br>")
+		rest = after
+	}
 	for k := len(tags) - 1; k >= 0; k-- {
 		b.WriteString("</" + tags[k] + ">")
 	}
@@ -414,8 +461,10 @@ func (b *htmlBuilder) flush() {
 		return
 	}
 	p := b.cur
-	// Trailing whitespace of a paragraph is not shown.
+	// A <br> that is the last of a block starts no line, as browsers show
+	// it, and trailing whitespace of a paragraph is not shown.
 	if n := len(p.Runs); n > 0 && b.pre == 0 {
+		p.Runs[n-1].Text = strings.TrimSuffix(p.Runs[n-1].Text, string(LineSeparator))
 		p.Runs[n-1].Text = strings.TrimRight(p.Runs[n-1].Text, " ")
 		if p.Runs[n-1].Text == "" {
 			p.Runs = p.Runs[:n-1]
@@ -446,6 +495,18 @@ func (b *htmlBuilder) begin() {
 		b.cur = Paragraph{Style: st}
 		b.started = true
 	}
+}
+
+// lineBreak adds a line break (<br>) within the paragraph being built, in
+// attributes a.
+func (b *htmlBuilder) lineBreak(a Attributes) {
+	b.begin()
+	// Whitespace around a line break is not shown.
+	if n := len(b.cur.Runs); n > 0 {
+		b.cur.Runs[n-1].Text = strings.TrimRight(b.cur.Runs[n-1].Text, " ")
+	}
+	b.cur.Runs = append(b.cur.Runs, Run{Text: string(LineSeparator), Attributes: a})
+	b.space = true
 }
 
 // text adds text in attributes a.
@@ -511,9 +572,14 @@ func (b *htmlBuilder) node(n *xhtml.Node, a Attributes) {
 	case atom.Script, atom.Style, atom.Head, atom.Title, atom.Template, atom.Noscript:
 		return
 	case atom.Br:
-		b.begin()
-		b.flush()
-		b.br = true
+		if b.pre > 0 {
+			// A code block holds a paragraph per line.
+			b.begin()
+			b.flush()
+			b.br = true
+		} else {
+			b.lineBreak(a)
+		}
 		return
 	case atom.Img:
 		src, alt := attr(n, "src"), attr(n, "alt")
@@ -602,7 +668,7 @@ func (b *htmlBuilder) node(n *xhtml.Node, a Attributes) {
 		block = true
 	case atom.Pre:
 		b.flush()
-		b.style = ParagraphStyle{CodeBlock: true, Indent: saved.Indent, Quote: saved.Quote, QuoteDepth: saved.QuoteDepth}
+		b.style = ParagraphStyle{CodeBlock: true, CodeInfo: preLanguage(n), Indent: saved.Indent, Quote: saved.Quote, QuoteDepth: saved.QuoteDepth}
 		b.pre++
 		defer func() { b.pre-- }()
 		block = true

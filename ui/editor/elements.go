@@ -1,22 +1,48 @@
 package editor
 
 import (
+	"github.com/egoist/mygo/internal/reactive"
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
-// elemKey names an element of the app's in the text: a block by its id,
-// or a replacement by where it starts.
+// elemKey names an element of the app's in the text: a block by its Key,
+// or its id without one, or a replacement by where it starts.
 type elemKey struct {
 	block bool
 	id    int
+	key   any
 }
 
 // elemNode is an element of the app's the editor placed: made as it came
-// into view, its Content run once, and removed as it leaves it.
+// into view, its Content run once, and removed as it leaves it. What
+// Content made with bindings is owner's, which goes with it, as a List
+// row's does (#3046).
 type elemNode struct {
-	el   ui.Element
-	pass int
+	el    ui.Element
+	owner *reactive.Owner
+	pass  int
+}
+
+// newElemNode makes an element with mk in an owner of its own under
+// parent, the owner the view was made in: what it makes goes with the
+// element (drop), or with the view.
+func newElemNode(parent *reactive.Owner, mk func() ui.Element) *elemNode {
+	n := &elemNode{}
+	run := func() { n.owner = reactive.NewOwner() }
+	if parent != nil {
+		parent.Run(run)
+	} else {
+		run()
+	}
+	n.owner.Run(func() { n.el = mk() })
+	return n
+}
+
+// drop removes the element, and disposes what its content made.
+func (n *elemNode) drop() {
+	n.el.Remove()
+	n.owner.Dispose()
 }
 
 // placeElements places the elements of the replacements and the blocks
@@ -42,7 +68,13 @@ func (ed *editor) placeElements(w, h float32) {
 					continue
 				}
 				b := &v.blocks[p.blockIndex]
-				n := ed.elem(elemKey{true, b.id}, b.Label, b.Interactive, func(e ui.Element) { b.Content(e, b.Block) })
+				ek := elemKey{block: true, id: b.id}
+				if b.keyed() {
+					// The Key names the element wherever SetBlocks moves
+					// the block.
+					ek = elemKey{block: true, key: b.Key}
+				}
+				n := ed.elem(ek, b.Label, b.Interactive, func(e ui.Element) { b.Content(e, b.Block) })
 				x := ed.textX - ed.gutterW
 				_, bh := n.el.MeasureWithin(p.rect.W, 1e30)
 				if bh > 0 && b.rowHeight(v.lineHeight) != bh {
@@ -57,7 +89,7 @@ func (ed *editor) placeElements(w, h float32) {
 			if !ok || r.Content == nil {
 				continue
 			}
-			n := ed.elem(elemKey{false, r.Start}, r.Label, r.Interactive, func(e ui.Element) { r.Content(e, r) })
+			n := ed.elem(elemKey{block: false, id: r.Start}, r.Label, r.Interactive, func(e ui.Element) { r.Content(e, r) })
 			n.el.Place(ed.textX+p.rect.X-ed.scrollX, float32(float64(p.rect.Y)-ed.scrollY), p.rect.W, p.rect.H)
 		}
 		if remeasure {
@@ -67,7 +99,7 @@ func (ed *editor) placeElements(w, h float32) {
 	}
 	for k, n := range ed.elems {
 		if n.pass != ed.pass {
-			n.el.Remove()
+			n.drop()
 			delete(ed.elems, k)
 		}
 	}
@@ -77,11 +109,13 @@ func (ed *editor) placeElements(w, h float32) {
 func (ed *editor) elem(k elemKey, label string, interactive bool, content func(e ui.Element)) *elemNode {
 	n := ed.elems[k]
 	if n == nil {
-		n = &elemNode{}
-		ed.elemBox.Children(func() {
-			n.el = ui.Box()
-			ed.describeElement(n.el, label, interactive)
-			n.el.Children(func() { content(n.el) })
+		n = newElemNode(ed.owner, func() (el ui.Element) {
+			ed.elemBox.Children(func() {
+				el = ui.Box()
+				ed.describeElement(el, label, interactive)
+				el.Children(func() { content(el) })
+			})
+			return el
 		})
 		ed.elems[k] = n
 	}
@@ -111,8 +145,31 @@ func (ed *editor) describeElement(e ui.Element, label string, interactive bool) 
 func (ed *editor) dropElems(blocks bool) {
 	for k, n := range ed.elems {
 		if k.block == blocks {
-			n.el.Remove()
+			n.drop()
 			delete(ed.elems, k)
 		}
+	}
+}
+
+// dropBlockElems removes the elements of the blocks, for those set anew
+// to make theirs with their Content, but those of the keyed blocks still
+// shown, which keep theirs.
+func (ed *editor) dropBlockElems() {
+	if len(ed.elems) == 0 {
+		return
+	}
+	v := &ed.view
+	live := v.blockKeysOf(v.blocks)
+	for k, n := range ed.elems {
+		if !k.block {
+			continue
+		}
+		if k.key != nil {
+			if _, ok := live[k.key]; ok {
+				continue
+			}
+		}
+		n.drop()
+		delete(ed.elems, k)
 	}
 }

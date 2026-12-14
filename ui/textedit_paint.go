@@ -37,14 +37,26 @@ func (ed *textEdit) layVisible(h float32) {
 // scrollBy scrolls a text area's text, a NoWrap one's sideways too, as
 // Shift turns a mouse's wheel.
 func (ed *textEdit) scrollBy(dx, dy float32) bool {
+	if ed.noWrap && ed.e.mods&Shift != 0 && dx == 0 {
+		dx, dy = dy, 0
+	}
+	return ed.scrollXY(dx, dy)
+}
+
+// ownBarScroll scrolls a text area's text by (dx, dy), as its scroll
+// bars do (ownBars).
+func (ed *textEdit) ownBarScroll(dx, dy float32) { ed.scrollXY(dx, dy) }
+
+// scrollXY scrolls a text area's text by (dx, dy), a NoWrap one's
+// sideways too, and reports whether it moved.
+func (ed *textEdit) scrollXY(dx, dy float32) bool {
 	if !ed.multi {
 		return false
 	}
+	// The wheel, the bars or a drag take over from a ScrollTo on its way.
+	ed.e.stopScroll(ed.id)
 	moved := false
 	if ed.noWrap {
-		if ed.e.mods&Shift != 0 && dx == 0 {
-			dx, dy = dy, 0
-		}
 		lo, hi := ed.extentX(ed.viewW)
 		if x := max(lo, min(ed.scrollX+dx, hi-ed.viewW)); x != ed.scrollX {
 			ed.scrollX, moved = x, true
@@ -154,6 +166,12 @@ func (ed *textEdit) place(w, h, cw float32) {
 		ed.reveal = false
 		return
 	}
+	// Where ScrollTo goes, unless the caret moved since: it shows then.
+	scroll := ed.scrollPending && !reveal
+	ed.scrollPending = false
+	if scroll {
+		ed.setScroll(max(0, min(ed.scrollToY, ed.height()-h)))
+	}
 	ed.layVisible(h)
 	if ed.reveal {
 		_, cy, ch = ed.caretXY(ed.caret)
@@ -178,7 +196,11 @@ func (ed *textEdit) place(w, h, cw float32) {
 	// Within the text, as its heights are known now: what comes into
 	// view at its end is measured, which may move the end again.
 	for range 3 {
-		y := max(0, min(ed.scrollY, ed.height()-h))
+		y := ed.scrollY
+		if scroll {
+			y = ed.scrollToY
+		}
+		y = max(0, min(y, ed.height()-h))
 		if y == ed.scrollY {
 			break
 		}
@@ -190,8 +212,10 @@ func (ed *textEdit) place(w, h, cw float32) {
 		return
 	}
 	// Sideways, a NoWrap area's: the caret comes into view as it moves,
-	// and the view stays within the lines.
-	if reveal {
+	// ScrollTo goes where it says, and the view stays within the lines.
+	if scroll {
+		ed.scrollX = ed.scrollToX
+	} else if reveal {
 		cx, _, _ = ed.caretXY(ed.caret)
 		if cx < ed.scrollX {
 			ed.scrollX = cx
@@ -233,12 +257,17 @@ func (ed *textEdit) draw(p *Painter, r Rect) {
 	p.Clip(Rect{r.X + bw, r.Y + bw, max(r.W-2*bw, 0), max(r.H-2*bw, 0)}, max(st.Radius-bw, 0), func() {
 		ox, oy := x0-ed.scrollX, y0-ed.scrollY
 		if ed.n() == 0 && ed.composing == "" && ed.placeholder != "" {
-			pp, px := ed.params(ed.placeholder), ox
+			pp, px, py := ed.params(ed.placeholder), ox, oy
 			if !ed.multi {
-				// Aligned in the content box, as wide as its layout.
+				// Aligned in the content box, as wide as its layout, and
+				// centered in it as the value is: its line may be taller.
 				pp.Width, pp.Align, px = max(caretRoom(w, caretW), 1), ed.align, x0
 			}
-			p.Text(e.text.Layout(pp), px, oy, placeholder)
+			pl := e.text.Layout(pp)
+			if !ed.multi {
+				py = y0 + max((h-pl.Height)/2, 0)
+			}
+			p.Text(pl, px, py, placeholder)
 		}
 		a, b := ed.sel()
 		rs := ed.ranges()
@@ -301,21 +330,51 @@ func (ed *textEdit) draw(p *Painter, r Rect) {
 	})
 	if ed.multi {
 		ed.forget(ed.top, last)
-		if total := ed.height(); total > h+0.5 && h > 0 {
-			const sw, inset = 6, 2
-			th := max(h*h/total, 24)
-			ty := r.Y + t + (h-th)*ed.scrollY/(total-h)
-			p.Fill(Rect{r.X + r.W - sw - inset, ty, sw, th}, p.Theme().Scrollbar, sw/2)
+		g := ed.ownBarGeometry(r)
+		if g.vertical {
+			p.Fill(g.v, p.Theme().Scrollbar, areaBarWidth/2)
 		}
-		if ed.noWrap {
-			if lo, hi := ed.extentX(w); hi-lo > w+0.5 && w > 0 {
-				// Sideways, along the bottom.
-				const sw, inset = 6, 2
-				total := hi - lo
-				tw := max(w*w/total, 24)
-				tx := r.X + l + (w-tw)*(ed.scrollX-lo)/(total-w)
-				p.Fill(Rect{tx, r.Y + r.H - sw - inset, tw, sw}, p.Theme().Scrollbar, sw/2)
-			}
+		if g.horizontal {
+			p.Fill(g.h, p.Theme().Scrollbar, areaBarWidth/2)
 		}
 	}
+}
+
+// areaBarWidth is how wide a text area's scroll bars' thumbs are, and
+// areaBarInset how far in from its box's edge they are.
+const areaBarWidth, areaBarInset = 6, 2
+
+// ownBarGeometry returns where a text area whose box is at box shows its
+// scroll bars (ownBars): the one at its right as high as its view, and a
+// NoWrap one's along its bottom as wide, each of a thumb's width and the
+// room around it, which a press takes, and whose thumb moves along all of
+// it.
+func (ed *textEdit) ownBarGeometry(box Rect) scrollGeometry {
+	g := scrollGeometry{style: ScrollbarStyle{Flush: true}}
+	if !ed.multi {
+		return g
+	}
+	l, t, rr, b := ed.e.style(ed.id).edges()
+	w, h := max(box.W-l-rr, 0), max(box.H-t-b, 0)
+	const sw, inset = areaBarWidth, areaBarInset
+	if total := ed.height(); total > h+0.5 && h > 0 {
+		g.vertical = true
+		g.viewH, g.contentH, g.offY = h, total, ed.scrollY
+		x := box.X + box.W - sw - inset
+		g.vTrack = Rect{x - inset, box.Y + t, sw + 2*inset, h}
+		at, length := scrollThumb(box.Y+t, h, h, total, ed.scrollY, 24, 0)
+		g.v = Rect{x, at, sw, length}
+	}
+	if ed.noWrap {
+		if lo, hi := ed.extentX(w); hi-lo > w+0.5 && w > 0 {
+			// Sideways, along the bottom.
+			g.horizontal = true
+			g.viewW, g.contentW, g.offX = w, hi-lo, ed.scrollX-lo
+			y := box.Y + box.H - sw - inset
+			g.hTrack = Rect{box.X + l, y - inset, w, sw + 2*inset}
+			at, length := scrollThumb(box.X+l, w, w, hi-lo, ed.scrollX-lo, 24, 0)
+			g.h = Rect{at, y, length, sw}
+		}
+	}
+	return g
 }

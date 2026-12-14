@@ -2,7 +2,7 @@
 
 <!-- preview menu-button 120 -->
 
-`ui.MenuButton` 创建一个显示标签和向下箭头的按钮，单击它，或在它具有焦点时按 Enter、Space、Down 或 Up，会在下方打开一个菜单。构建函数在每次菜单打开时运行，读取应用的当前状态但不跟随它（信号用 `Peek`）；每个菜单项的 `OnClick` 在菜单关闭后运行：
+`ui.MenuButton` 创建一个显示标签和向下箭头的按钮，单击它，或在它具有焦点时按 Enter、Space、Down 或 Up，会在下方打开一个菜单。构建函数在每次菜单打开时运行，读取应用的当前状态（信号用 `Peek`：系统菜单在显示期间不会变化，而绘制的菜单会[跟随](context-menu.md#跟随应用的状态)它用 `Get` 读取的内容）；每个菜单项的 `OnClick` 在菜单关闭后运行：
 
 ```go
 sortBy := ui.NewSignal("Name")
@@ -102,6 +102,8 @@ m.Popup(func(panel ui.Element) {
 	})
 })
 ```
+
+`Element.MenuBase(open)` 可以把同一个菜单挂到应用构建的元素上，并保留它的外观：例如[拆分按钮](split-button.md#由应用构建)的箭头，或任何其他打开应用构建菜单的元素。
 
 `Submenu` 在菜单的 `Popup` 中创建，返回子菜单的各个部分：它的 `Trigger` 是菜单中的一项，指针移到它上面或单击它时，会在旁边打开子菜单；按 Right、Enter 或 Space 时也会打开，焦点位于子菜单的第一项。Left 和 Escape 关闭子菜单，焦点回到它的菜单项；选择其中一项会关闭所有菜单。指针朝子菜单移动时经过菜单的其他项，子菜单保持打开，与 macOS 的菜单一样。
 

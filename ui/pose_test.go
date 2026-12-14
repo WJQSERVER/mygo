@@ -61,6 +61,48 @@ func TestPoseMovesInFramesThatOnlyPaint(t *testing.T) {
 	}
 }
 
+// A pose coming to rest in frames that only paint tells Transitioning
+// so in the frame it settles, without a layout to see it.
+func TestPoseSettlesInFramesThatOnlyPaint(t *testing.T) {
+	moved := NewSignal(false)
+	var card Element
+	tt := NewTester(func() {
+		card = Box().Style(style.Dynamic(func() style.Attr {
+			st := style.Of(style.Width(40), style.Height(40), Animate(poseLinear))
+			if moved.Get() {
+				st = style.Of(st, style.X(100))
+			}
+			return st
+		}))
+	}, 200, 100)
+	moving := card.Transitioning()
+	var seen []bool
+	Watch(moving.Get, func(on, _ bool) { seen = append(seen, on) })
+	moved.Set(true)
+	tt.Frame()
+	before := tt.Stats()
+	tt.Advance(16 * time.Millisecond)
+	if !moving.Get() {
+		t.Fatal("on its way, the card is not transitioning")
+	}
+	for range 10 {
+		tt.Advance(16 * time.Millisecond)
+	}
+	// Only the Watch runs, for Transitioning: nothing lays out again.
+	if d := diff(tt.Stats(), before); d.Measured != 0 || d.Arranged != 0 {
+		t.Fatalf("moving, the frames measured %d and arranged %d nodes", d.Measured, d.Arranged)
+	}
+	if b := card.Bounds(); b.X != 100 {
+		t.Fatalf("at rest, the card shows at %v", b.X)
+	}
+	if moving.Get() {
+		t.Error("the card at rest is transitioning")
+	}
+	if len(seen) != 3 || !seen[1] || seen[2] {
+		t.Errorf("Transitioning went %v, not false, true, false", seen)
+	}
+}
+
 func TestPoseWithoutMotion(t *testing.T) {
 	lifted := NewSignal(false)
 	var card Element
@@ -202,5 +244,45 @@ func TestPosePercent(t *testing.T) {
 	tt.Advance(32 * time.Millisecond)
 	if b := card.Bounds(); b.X < 10 || b.X > 40 || !moving.Get() {
 		t.Errorf("on its way from 45 to 5, the card shows at %v", b.X)
+	}
+}
+
+// OnPointerMove reports coordinates in the element's local box after undoing
+// poses on the element and its ancestors, matching OnPointer.
+func TestOnPointerMoveUnposesTransforms(t *testing.T) {
+	var moved, pressed Point
+	var gotMove, gotPress bool
+	tt := NewTester(func() {
+		Box().Style(style.Position(style.Absolute), style.Left(10), style.Top(20), style.X(40), style.Y(15)).Children(func() {
+			Box().Style(style.Width(80), style.Height(60), style.X(20), style.Y(10), style.Scale(2), style.Origin(0, 0)).
+				OnPointerMove(func(x, y float32) {
+					moved = Point{x, y}
+					gotMove = true
+				}).
+				OnPointer(func(ev PointerEvent) {
+					if ev.Kind == PointerPress {
+						pressed = Point{ev.X, ev.Y}
+						gotPress = true
+					}
+				})
+		})
+	}, 300, 200)
+	// Visual origin is (10+40+20, 20+15+10) = (70, 45); at scale 2 around (0, 0),
+	// local (25, 15) sits at window (120, 75).
+	p := Point{120, 75}
+	tt.MoveTo(p)
+	if !gotMove {
+		t.Fatal("OnPointerMove did not fire over the posed element")
+	}
+	tt.Press(p, 0)
+	tt.Release(p)
+	if !gotPress {
+		t.Fatal("OnPointer did not fire over the posed element")
+	}
+	if math.Abs(float64(moved.X-25)) > 0.01 || math.Abs(float64(moved.Y-15)) > 0.01 {
+		t.Fatalf("OnPointerMove reported %+v, want {25 15}", moved)
+	}
+	if math.Abs(float64(moved.X-pressed.X)) > 0.01 || math.Abs(float64(moved.Y-pressed.Y)) > 0.01 {
+		t.Fatalf("OnPointerMove reported %+v, OnPointer reported %+v", moved, pressed)
 	}
 }

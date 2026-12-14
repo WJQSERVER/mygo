@@ -133,7 +133,7 @@ func (s *lateSource) read(dst []float32) (int, bool) {
 	return n, false
 }
 
-func (*lateSource) seek(int64)                 {}
+func (*lateSource) seek(int64, bool)           {}
 func (*lateSource) setLoop(bool, int64, int64) {}
 func (*lateSource) close()                     {}
 
@@ -175,7 +175,7 @@ func (s *dcSource) read(dst []float32) (int, bool) {
 	return n, false
 }
 
-func (*dcSource) seek(int64)                 {}
+func (*dcSource) seek(int64, bool)           {}
 func (*dcSource) setLoop(bool, int64, int64) {}
 func (*dcSource) close()                     {}
 

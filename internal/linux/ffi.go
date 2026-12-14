@@ -146,6 +146,8 @@ var (
 	gFileNewForPath                func(path *byte) ptr
 	gFileGetURI                    func(file ptr) ptr
 	gFileTrash                     func(file ptr, cancellable ptr, err *ptr) bool
+	gBusGet                        func(busType int32, cancellable, cb, data ptr)
+	gBusGetFinish                  func(res ptr, err *ptr) ptr
 	gBusGetSync                    func(busType int32, cancellable ptr, err *ptr) ptr
 	gDBusConnectionCallSync        func(conn ptr, name, path, iface, method *byte, params ptr, replyType ptr, flags int32, timeout int32, cancellable ptr, err *ptr) ptr
 	gDBusConnectionSignalSubscribe func(conn ptr, sender, iface, member, path, arg0 *byte, flags int32, cb ptr, data ptr, free ptr) uint32
@@ -162,6 +164,7 @@ var (
 	gVariantGetBoolean             func(v ptr) bool
 	gVariantGetDouble              func(v ptr) float64
 	gVariantGetString              func(v ptr, length *uintptr) ptr
+	gVariantRef                    func(v ptr) ptr
 	gVariantUnref                  func(v ptr)
 	gVariantGetVariant             func(v ptr) ptr
 	gVariantGetTypeString          func(v ptr) ptr
@@ -272,13 +275,14 @@ var (
 	gdkPixbufNewFromData            func(data unsafe.Pointer, colorspace int32, alpha bool, bits, width, height, stride int32, destroy, destroyData ptr) ptr
 	gdkPixbufCopy                   func(p ptr) ptr
 
-	gListModelGetNItems func(m ptr) uint32
-	gListModelGetItem   func(m ptr, i uint32) ptr
-	gBytesNew           func(data unsafe.Pointer, size uintptr) ptr
-	gBytesNewTake       func(data unsafe.Pointer, size uintptr) ptr
-	gBytesUnref         func(b ptr)
-	gBytesGetData       func(b ptr, size *uintptr) unsafe.Pointer
-	gMalloc             func(size uintptr) unsafe.Pointer
+	gListModelGetNItems   func(m ptr) uint32
+	gListModelGetItem     func(m ptr, i uint32) ptr
+	gBytesNew             func(data unsafe.Pointer, size uintptr) ptr
+	gBytesNewTake         func(data unsafe.Pointer, size uintptr) ptr
+	gBytesNewWithFreeFunc func(data unsafe.Pointer, size uintptr, free, user ptr) ptr
+	gBytesUnref           func(b ptr)
+	gBytesGetData         func(b ptr, size *uintptr) unsafe.Pointer
+	gMalloc               func(size uintptr) unsafe.Pointer
 )
 
 type gdkRectangle struct{ X, Y, Width, Height int32 }
@@ -467,6 +471,7 @@ var (
 	gtkWidgetGetCursor                      func(w ptr) ptr
 	gdkDNDEventGetDrop                      func(e ptr) ptr
 	gdkDropGetFormats                       func(d ptr) ptr
+	gdkDropGetDrag                          func(d ptr) ptr
 	gdkContentFormatsContainMimeType        func(f ptr, mime *byte) bool
 	gtkAboutDialogNew                       func() ptr
 	gtkAboutDialogSetProgramName            func(d ptr, s *byte)
@@ -679,6 +684,7 @@ func load() error {
 	mustBind(g, &gVariantGetBoolean, "g_variant_get_boolean")
 	mustBind(g, &gVariantGetDouble, "g_variant_get_double")
 	mustBind(g, &gVariantGetString, "g_variant_get_string")
+	mustBind(g, &gVariantRef, "g_variant_ref")
 	mustBind(g, &gVariantUnref, "g_variant_unref")
 	mustBind(g, &gVariantGetVariant, "g_variant_get_variant")
 	mustBind(g, &gVariantGetTypeString, "g_variant_get_type_string")
@@ -711,6 +717,8 @@ func load() error {
 	mustBind(i, &gFileNewForPath, "g_file_new_for_path")
 	mustBind(i, &gFileGetURI, "g_file_get_uri")
 	mustBind(i, &gFileTrash, "g_file_trash")
+	mustBind(i, &gBusGet, "g_bus_get")
+	mustBind(i, &gBusGetFinish, "g_bus_get_finish")
 	mustBind(i, &gBusGetSync, "g_bus_get_sync")
 	mustBind(i, &gDBusConnectionEmitSignal, "g_dbus_connection_emit_signal")
 	mustBind(i, &gDBusConnectionCallSync, "g_dbus_connection_call_sync")
@@ -811,6 +819,7 @@ func load() error {
 	mustBind(i, &gListModelGetItem, "g_list_model_get_item")
 	mustBind(g, &gBytesNew, "g_bytes_new")
 	mustBind(g, &gBytesNewTake, "g_bytes_new_take")
+	mustBind(g, &gBytesNewWithFreeFunc, "g_bytes_new_with_free_func")
 	mustBind(g, &gBytesUnref, "g_bytes_unref")
 	mustBind(g, &gBytesGetData, "g_bytes_get_data")
 	mustBind(g, &gMalloc, "g_malloc")
@@ -975,6 +984,7 @@ func load() error {
 	mustBind(t, &gtkWidgetGetCursor, "gtk_widget_get_cursor")
 	mustBind(t, &gdkDNDEventGetDrop, "gdk_dnd_event_get_drop")
 	mustBind(t, &gdkDropGetFormats, "gdk_drop_get_formats")
+	mustBind(t, &gdkDropGetDrag, "gdk_drop_get_drag")
 	mustBind(t, &gdkContentFormatsContainMimeType, "gdk_content_formats_contain_mime_type")
 	mustBind(t, &gtkAboutDialogNew, "gtk_about_dialog_new")
 	mustBind(t, &gtkAboutDialogSetProgramName, "gtk_about_dialog_set_program_name")
@@ -1053,6 +1063,9 @@ var schemeOnce sync.Once
 // first call, persistCookies, waits for the main thread, whose users of
 // WebKit all call webKit first.
 func webKit() error {
+	if !webViewBuilt {
+		return errBuiltWithoutWebView
+	}
 	webKitOnce.Do(func() {
 		errWebKit = loadWebKit()
 		webKitLoaded.Store(errWebKit == nil)

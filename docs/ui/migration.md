@@ -118,7 +118,9 @@ These compile as they are, or nearly, and do something else:
   `c.Preferences()`, `c.Zoom()`, `c.Modifiers()` and `c.Direction()` keep
   their signatures: read in a binding, a memo or an effect, they are
   followed; read in a view's body, which runs once, they are what they
-  were as the view was made. `c.Size()`, `c.SafeArea()`, `c.WindowActive()`
+  were as the view was made, and `Tester.Untracked` and `mygo vet` report
+  the read as they report a signal's (`ui.Untrack` reads once on
+  purpose). `c.Size()`, `c.SafeArea()`, `c.WindowActive()`
   and the others that change return a `ui.Reader` (see [The window's
   context](#the-windows-context)).
 - **A language change can make a view anew.** A message the body shows
@@ -315,8 +317,11 @@ finding has a file and a line:
   component's body runs once, as the element is made, and never updates:
   pass the signal or a function to the property, read it in `Show`,
   `For`, `Dynamic`, `Watch` or `Effect`, or `Peek` it when once is
-  meant. The same goes for formatting a `*ui.Signal` with `fmt`. This is
-  the static twin of `Tester.Untracked`.
+  meant. The same goes for formatting a `*ui.Signal` with `fmt`, and for
+  the window's values read like signals (`c.Theme()`, `c.Preferences()`,
+  `c.Zoom()`, `c.Modifiers()`, `c.Direction()`): read them in a binding,
+  or in `ui.Untrack` when once is meant. This is the static twin of
+  `Tester.Untracked`.
 - **Elements made outside a view.** Making an element in a handler, a
   goroutine, `init` or a package variable panics; in a binding's
   function (a property's, `Effect`'s) it is made again on every change.
@@ -553,7 +558,7 @@ a row count. The row function gets the item. What `ListState` held is a
 method of the element the list returns: `.Select(sig)` and
 `.SelectMany(set)` (a `*ui.Signal[K]` and a `*ui.Set[K]` of keys, in
 place of `ListState.Selection` and `ui.Selection[K]`), `.FollowEnd()`,
-`.FollowAnimation(a)`, `.MoveAnimation(a)`, `.RowHeight(h)`,
+`.FollowAnimation(a)`, `.MoveAnimation(a)`, `.KeepOffset(v)`, `.RowHeight(h)`,
 `.Reorder(fn)` and `.EndReached(fn)`. `el.ItemKey(fn)` is the key
 function, `el.Selection(sel)` is `.Select` or `.SelectMany`, and
 `RowWidth` and `ScrollWith` are methods of the list, and
@@ -913,8 +918,8 @@ migrate-ui` moves them. These are not:
 | Pre-1.0 | 1.0 |
 |---|---|
 | `p.Text(x, y, str, size, color)` | `l := p.ShapeText(str, s.FontSize(size), width)`, then `p.Text(l, x, y, color)` |
-| `ui.ShapeText(s, font, w)`, `ui.ShapeRichText(spans, font, w)`, `ui.ShapeRichTextWith(spans, font, shape)`, `Font.LineHeight` | `ui.ShapeText(str, st, w)`, `ui.ShapeRichText(spans, st, w)` and `ui.ShapeRichTextWith(spans, st, shape)`, taking an attribute, or a bundle of them (`s.Of(s.Font(…), s.FontSize(…), s.LineHeight(…))`), which `mygo migrate-ui` makes of a `ui.Font{…}`; the layout's type is not exported, so keep it in a variable, not a field |
-| `p.TextLayout(…)`, `ui.TextLayout` | `ShapeText`, and `p.Text` or `p.TextColored`; its layout exposes `Width`, `Height` and `Lines` as fields (not methods), `Caret(i)` and `CaretAt(p)` return `(x, y, h float32)` instead of `ui.Rect`, `IndexAt(x, y)` and `PositionAt(x, y)` take `(float32, float32)` instead of `ui.Point`, and `MoveCaret`, `SelectionRanges`, `PreviousBoundary`, `NextBoundary` and `Selection(start, end)` (for `SelectionRects`) count runes, not UTF-16 units (a `TextBuffer`'s `UTF16Offset` and `RuneOffset` convert) |
+| `ui.ShapeText(s, font, w)`, `ui.ShapeRichText(spans, font, w)`, `ui.ShapeRichTextWith(spans, font, shape)`, `Font.LineHeight` | `ui.ShapeText(str, st, w)`, `ui.ShapeRichText(spans, st, w)` and `ui.ShapeRichTextWith(spans, st, shape)`, taking an attribute, or a bundle of them (`s.Of(s.Font(…), s.FontSize(…), s.LineHeight(…))`), which `mygo migrate-ui` makes of a `ui.Font{…}`; they return a `*ui.TextLayout` |
+| `p.TextLayout(…)`, `ui.TextLayout` | `ShapeText`, and `p.Text` or `p.TextColored`; a `*ui.TextLayout` exposes `Width`, `Height` and `Lines` as fields (not methods), `Caret(i)` and `CaretAt(p)` return `(x, y, h float32)` instead of `ui.Rect`, `IndexAt(x, y)` and `PositionAt(x, y)` take `(float32, float32)` instead of `ui.Point`, and `MoveCaret`, `SelectionRanges`, `PreviousBoundary`, `NextBoundary` and `Selection(start, end)` (for `SelectionRects`) count runes, not UTF-16 units (a `TextBuffer`'s `UTF16Offset` and `RuneOffset` convert) |
 | `TextShape.Direction` | `TextShape.RTL` |
 | `p.Stroke(r, c, radius, width)` | `p.Border(r, c, width, radius)`: **the last two swap** |
 | `p.FocusRing(r, [4]float32{…})` | `p.FocusRing(r, radius)`, one radius |
@@ -967,7 +972,7 @@ the window's:
 | `tt.Press(x, y)`, `PressButton(b, x, y)`, `ReleaseButton(b, x, y)` | `tt.Press(p, mods)`, `PressButton(p, button, clicks)`, `ReleaseButton(p, button)` |
 | `tt.Move(x, y)` | `tt.MoveTo(p)`, or `tt.Hover("text")` |
 | `tt.Scroll(x, y, dx, dy)`, `tt.Wheel(x, y, dx, dy)`, `tt.Pinch(x, y, s)` | `tt.Scroll(p, dx, dy)`, `tt.Wheel(p, dx, dy, precise, mods)`, `tt.Pinch(p, s)` |
-| `tt.KeyDown(k)`, `tt.KeyUp(k)`, `KeyRepeat`, `KeyAt`, `TypeKey(mods, k, text)` | `tt.KeyPress(mods, k)`, `tt.KeyUp(mods, k)` or `tt.KeyRelease(mods, k)`, `tt.Key(mods, k)`, `tt.Type(text)` |
+| `tt.KeyDown(k)`, `tt.KeyUp(k)`, `KeyAt`, `TypeKey(mods, k, text)` | `tt.KeyPress(mods, k)`, `tt.KeyUp(mods, k)` or `tt.KeyRelease(mods, k)`, `tt.Key(mods, k)`, `tt.Type(text)` |
 | `tt.TouchDown`, `TouchMove`, `TouchUp(id, x, y)`, `TouchCancel(id)` | `tt.Touch(id, phase, p)`, `tt.FingerCancel()` |
 | `tt.ClickWith(mods, s)`, `ClickAtWith` | `tt.Press(p, mods)` and `tt.Release(p)` (`CancelPress` stays) |
 | `tt.SetSize(w, h)`, `tt.Now()`, `tt.FramePending()` | `tt.Resize(w, h)`, `tt.Advance(d)` (the clock, starting at `time.Unix(1_000_000, 0)`), `tt.FrameRequested()` (timers waiting are not frames asked for: `tt.Timers()`, `tt.NextTimer()`) |

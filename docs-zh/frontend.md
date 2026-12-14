@@ -242,6 +242,7 @@ mygo.NewWindow(mygo.WindowOptions{
 | `--mygo-titlebar-height` | 标题栏的高度 |
 | `--mygo-titlebar-inset-left`, `--mygo-titlebar-inset-right` | 控件从左右边缘占用的空间 |
 | `--mygo-titlebar-controls-bottom` | 控件从顶部边缘算起结束的位置：macOS 上交通灯按钮的底部，Linux 和 Windows 上标题栏的高度 |
+| `--mygo-titlebar-controls-left`、`--mygo-titlebar-controls-right` | 左侧控件从左边缘开始的距离（macOS 上交通灯按钮中的关闭按钮），以及右侧控件结束处到右边缘的距离（Windows 上为 `0px`） |
 
 在全屏时它们是 `0px`，此时控件隐藏（在 macOS 上，它们会随菜单栏一起回来）。页面的标题栏避开控件，并标记 `--app-region: drag`，以便拖动窗口：
 
@@ -288,7 +289,7 @@ onFileDrop(({ paths, x, y }) => {
 });
 ```
 
-Go 侧则用 `win.OnFileDrop`。页面自己的拖放仍然可用：它的 drop 监听器仍会收到 `File` 对象，而把文件拖放到页面不处理的地方，不会再让页面被该文件替换。
+Go 侧则用 `win.OnFileDrop`。页面自己的拖放仍然可用：它的 drop 监听器仍会收到 `File` 对象，而把文件拖放到页面不处理的地方，不会再让页面被该文件替换。在 Linux 上，WebKitGTK 2.50.3 及以后的版本不把 `File` 对象交给页面（[WebKit bug 323277](https://bugs.webkit.org/show_bug.cgi?id=323277)），所以在那里要用 `onFileDrop` 取得文件。
 
 ## 深色模式
 

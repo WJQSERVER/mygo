@@ -104,7 +104,9 @@ such as `IsVisible` or `Maximize`, which finds it shown. `OnShow` added
 right after `NewWindow` hears that show, and `Hide` keeps it from
 happening. Called from another goroutine, `NewWindow` shows the window and
 returns while the main thread goes on drawing it: guard the variable
-there, or set it with `Window.Update`.
+there, or set it with `Window.Update`. A view that has no such variable at
+hand finds its window with `mygo.CurrentWindow()`
+([Finding windows](#finding-windows)).
 
 ## Remember where windows were
 
@@ -1084,9 +1086,10 @@ mygo.NewWindow(mygo.WindowOptions{
 Its timers keep their rate and its process the priority of a visible page's,
 in windows and in [web views](ui/web-view.md) alike. A covered window's page keeps
 its animation frames too on macOS and Windows, but the page of a hidden or
-minimized window still goes hidden (`document.visibilityState`) on macOS and
-Linux, and so does a web view of a hidden window on Windows, which draws
-nothing then: run what must go on with timers.
+minimized window still goes hidden (`document.visibilityState`) and draws
+nothing, on every platform: run what must go on with timers. On Windows a
+window created `Hidden` draws its page until it first shows, so that it
+shows the page at once.
 
 | | |
 |---|---|
@@ -1142,6 +1145,47 @@ that plays is often the first to show a page, and its option is enough. One
 whose first window shows a page gives that window the option too, or creates
 the page that plays first. Two processes of the app must agree, as with
 `ThrottlingOff`.
+
+### Idle pages
+
+An app may keep a page open while it is idle, because opening it again is
+slow: the player of a hidden window, between the tracks it plays, keeps a
+whole web engine in memory. On Windows the app can make it cost less
+without closing it. `SetMemoryTarget(mygo.MemoryLow)` asks the engine to
+give back what memory of the page it can; `Suspend` stops a page that
+doesn't show, as a browser puts a tab to sleep, and `Resume` brings it back
+in less time than loading it would take:
+
+```go
+page := player.Page()
+// Its track ended.
+page.SetMemoryTarget(mygo.MemoryLow)
+// Minutes later, still idle.
+player.Hide()
+page.Suspend(func(err error) {
+	if err != nil {
+		log.Println("player stays awake:", err) // it shows, plays, or can't
+	}
+})
+// Before it plays again.
+page.Resume()
+page.SetMemoryTarget(mygo.MemoryNormal)
+```
+
+The memory target is a hint, which lasts as the page navigates: the page
+goes on running. `Suspend` stops the page's scripts, timers and animations;
+its `done` runs on the main thread with `nil` once the page is suspended
+(`IsSuspended`), or with why it isn't: the page shows (a visible window not
+minimized, or a [web view](ui/web-view.md) its window's native UI shows), the engine keeps it awake (as a browser keeps a tab playing sound
+awake), or the platform can't (`errors.ErrUnsupported`). A suspended page
+wakes when its window shows, when it navigates, and with `Resume`, which an
+app calls before it needs the page again, to run its script (`Eval`) among
+others. A web view's page has them too.
+
+| | Memory target | Suspend |
+|---|---|---|
+| Windows | `MemoryUsageTargetLevel` of WebView2 (`ICoreWebView2_19`); nothing on older runtimes | `TrySuspend` of WebView2 (`ICoreWebView2_3`), which suspends only an invisible web view: the page of a hidden or minimized window is one ([Background pages](#background-pages)), and MyGo makes that of a window created `Hidden` invisible first, until the window shows or `Resume`; `errors.ErrUnsupported` on older runtimes |
+| macOS, Linux | nothing: WebKit has no such hint for a page | `errors.ErrUnsupported`: WebKit has no API to suspend a page, though it slows the page of a hidden window down on its own ([Background pages](#background-pages)) |
 
 ### Camera and microphone
 
@@ -1524,6 +1568,12 @@ than keep the ID.
 - `mygo.Windows()` lists the open windows, `mygo.FocusedWindow()` returns
   the focused one and `mygo.WindowByID(id)` the one with an `ID()`, which
   pages know as `runtime().windowId`.
+- `mygo.CurrentWindow()` returns the window whose native UI runs: the one
+  whose view is being made, or whose event handler, effect or timer runs
+  (a flyout's own window in a flyout), focused or not. A component deep in
+  a view finds its window with it, to parent a dialog to it or close it:
+  `ui.Button("Close").OnClick(func() { mygo.CurrentWindow().Close() })`.
+  Outside native UI, and on other goroutines, it returns nil.
 - `mygo.CallerWindow(ctx)` returns the window whose page called a bound
   method, and `mygo.CallerPage(ctx)` the page: the window's, or that of a
   web view in a window of native UI ([Web view](ui/web-view.md)). Given
@@ -1579,3 +1629,9 @@ background, under a compositing window manager or on Wayland.
 `win.NativeHandle()` returns the native window, an `NSWindow*` on macOS, a
 `GtkWindow*` on Linux and an `HWND` on Windows, for APIs MyGo does not
 cover. Call native APIs on the main thread with `mygo.RunOnMain`.
+
+`win.Page().NativeHandle()` returns the web view showing the page, a
+`WKWebView*` on macOS, a `WebKitWebView*` on Linux and an `ICoreWebView2*`
+on Windows (0 on phones and in browsers), for what MyGo does not wrap, as
+WebView2's `CallDevToolsProtocolMethod`. MyGo owns it: don't release it or
+keep it past the window's close.

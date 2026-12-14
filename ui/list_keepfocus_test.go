@@ -17,7 +17,10 @@ func TestListKeepFocus(t *testing.T) {
 	tt := NewTester(func() {
 		Column().Style(style.Padding(10), style.Gap(4)).Children(func() {
 			TextInput(NewSignal("")).Label("field")
-			l = List(ints(3), self, func(i int, r ListRow) { Textf("row %d", i) }).Select(sel).KeepFocus().
+			l = List(ints(3), self, func(i int, r ListRow) {
+				Textf("row %d", i)
+				r.Element().ContextMenu(func(m *Menu) { m.Item("Copy") })
+			}).Select(sel).KeepFocus().
 				Style(style.Height(200)).Label("rows")
 			Button("After")
 		})
@@ -26,6 +29,15 @@ func TestListKeepFocus(t *testing.T) {
 	tt.Click("row 2")
 	if sel.Peek() != 2 || !tt.Focused("field") {
 		t.Errorf("a press on a row: chosen %d, the field focused %v", sel.Peek(), tt.Focused("field"))
+	}
+	if err := tt.RightClick("row 1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.ChooseMenuItem("Copy"); err != nil {
+		t.Fatal(err)
+	}
+	if !tt.Focused("field") {
+		t.Error("a row's context menu took the focus from the field")
 	}
 	r, _ := tt.Find("rows")
 	tt.ClickAt(Point{r.X + r.W/2, r.Y + r.H - 10})
@@ -43,5 +55,19 @@ func TestListKeepFocus(t *testing.T) {
 	}
 	if !sbAccent(tt, l, 2) {
 		t.Error("the row chosen does not show in the accent")
+	}
+}
+
+// Setting a list to keep the accent, or the focus elsewhere, writes no
+// signal of the view's: it is the list's own state, set as it is made, as
+// a command palette's list is each time the palette opens.
+func TestListKeepFocusWritesNothing(t *testing.T) {
+	items := NewSignalFunc[[]string]([]string{"a", "b"}, nil)
+	tt := NewTester(func() {
+		List(items, func(s string) string { return s }, func(s string, row ListRow) { Text(s) }).KeepFocus()
+		List(items, func(s string) string { return s }, func(s string, row ListRow) { Text(s) }).KeepAccent()
+	}, 200, 200)
+	if w := tt.OwnedWrites(); len(w) > 0 {
+		t.Errorf("writes while the view is made: %v", w)
 	}
 }
