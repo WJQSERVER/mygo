@@ -149,20 +149,63 @@ func compareFields(a, b string) int {
 		case y == "":
 			return 1
 		}
-		// Semantic version numbers have no size limit. Compare decimal
-		// strings directly so a field too large for an int is still a
-		// number, both against another number and against a word.
-		xnum, ynum := decimal(x), decimal(y)
-		switch {
-		case xnum && ynum:
-			return compareDecimal(x, y)
-		case xnum:
-			return -1 // numbers sort before words
-		case ynum:
+		// A field is runs of digits and of letters, compared run by
+		// run (natural order): 7b9 before 7b11, where the whole
+		// field as words put b9 after b11 and every later beta
+		// looked older than the versions before it. Semantic version
+		// numbers have no size limit, so digit runs compare as
+		// decimal strings, not through an int.
+		if c := compareNatural(x, y); c != 0 {
+			return c
+		}
+		continue
+	}
+	return 0
+}
+
+// compareNatural compares x and y run by run: digit runs numerically
+// (a number sorts before a word), letter runs in ASCII order, and a
+// shorter run of runs first. So the patch of 1.4.7b9 < 1.4.7b11 <
+// 1.4.8, where whole-field words put every beta after the next
+// patch and b9 after b11.
+func compareNatural(x, y string) int {
+	for len(x) > 0 && len(y) > 0 {
+		xd, yd := x[0] >= '0' && x[0] <= '9', y[0] >= '0' && y[0] <= '9'
+		if xd != yd {
+			if xd {
+				return -1 // numbers sort before words
+			}
 			return 1
 		}
-		// Identifiers with letters or hyphens compare in ASCII order.
-		return strings.Compare(x, y)
+		i, j := 1, 1
+		if xd {
+			for i < len(x) && x[i] >= '0' && x[i] <= '9' {
+				i++
+			}
+			for j < len(y) && y[j] >= '0' && y[j] <= '9' {
+				j++
+			}
+			if c := compareDecimal(x[:i], y[:j]); c != 0 {
+				return c
+			}
+		} else {
+			for i < len(x) && !(x[i] >= '0' && x[i] <= '9') {
+				i++
+			}
+			for j < len(y) && !(y[j] >= '0' && y[j] <= '9') {
+				j++
+			}
+			if c := strings.Compare(x[:i], y[:j]); c != 0 {
+				return c
+			}
+		}
+		x, y = x[i:], y[j:]
+	}
+	switch {
+	case len(x) > 0:
+		return 1
+	case len(y) > 0:
+		return -1
 	}
 	return 0
 }
